@@ -1,6 +1,7 @@
 #include "idt.h"
 #include "ports.h"
 #include "terminal.h"
+#include "display.h"
 #include "keyboard.h"
 #include "mouse.h"
 #include "sound.h"
@@ -381,6 +382,8 @@ void fault_handler_main(unsigned int esp, unsigned int vector) {
 
     last_fault_record(vector, meta, eip, cs, eflags, user_esp, user_ss, err, cr2);
 
+    /* Restore the console before reporting a fatal fault in its graphics owner. */
+    if (proc && user_mode) display_release(proc);
     terminal_puts(tag);
     terminal_puts(" eip=");
     terminal_put_hex(eip);
