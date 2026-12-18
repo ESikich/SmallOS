@@ -5,7 +5,9 @@ global idt_flush
 global irq0_stub
 global irq1_stub
 global irq5_stub
+global irq7_stub
 global irq12_stub
+global irq15_stub
 global isr0_stub
 global isr1_stub
 global isr2_stub
@@ -230,6 +232,30 @@ irq12_stub:
     pop ds
     popa
     iretd
+
+; The 8259 can deliver its lowest-priority vector even with that IRQ masked.
+; For a spurious interrupt, bit 7 of the corresponding ISR is clear.
+%macro PIC_LAST_IRQ 2
+irq%1_stub:
+    push eax
+    mov al, 0x0b            ; OCW3: select the in-service register
+    out %2, al
+    in al, %2
+    test al, 0x80
+    jz %%done
+    mov al, 0x67            ; specific EOI for the controller's IRQ7
+    out %2, al
+%%done:
+%if %1 = 15
+    mov al, 0x62            ; master accepted the cascade, even if slave was spurious
+    out 0x20, al
+%endif
+    pop eax
+    iretd
+%endmacro
+
+PIC_LAST_IRQ 7, 0x20
+PIC_LAST_IRQ 15, 0xa0
 
 ISR_NOERR 0
 ISR_NOERR 1

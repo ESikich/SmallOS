@@ -14,7 +14,9 @@ extern void idt_flush(unsigned int);
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq5_stub(void);
+extern void irq7_stub(void);
 extern void irq12_stub(void);
+extern void irq15_stub(void);
 extern void isr0_stub(void);
 extern void isr1_stub(void);
 extern void isr2_stub(void);
@@ -159,7 +161,9 @@ void idt_init(void) {
     idt_set_gate(32,  (unsigned int)irq0_stub,   KERNEL_CS_SELECTOR, IDT_FLAG_INT_GATE_KERNEL);
     idt_set_gate(33,  (unsigned int)irq1_stub,   KERNEL_CS_SELECTOR, IDT_FLAG_INT_GATE_KERNEL);
     idt_set_gate(37,  (unsigned int)irq5_stub,   KERNEL_CS_SELECTOR, IDT_FLAG_INT_GATE_KERNEL);
+    idt_set_gate(39,  (unsigned int)irq7_stub,   KERNEL_CS_SELECTOR, IDT_FLAG_INT_GATE_KERNEL);
     idt_set_gate(44,  (unsigned int)irq12_stub,  KERNEL_CS_SELECTOR, IDT_FLAG_INT_GATE_KERNEL);
+    idt_set_gate(47,  (unsigned int)irq15_stub,  KERNEL_CS_SELECTOR, IDT_FLAG_INT_GATE_KERNEL);
 
     /*
      * int 0x80 syscall gate — DPL=3 so ring-3 code can invoke it.
