@@ -397,6 +397,21 @@ Those negative images omit boot-started dynamic service binaries so the smoke
 owns the failure under test; the canonical image still stages `ftpd`,
 `tcpecho`, and `sockeof` dynamically.
 
+## Boot directly into an application
+
+Set `BOOT_COMMAND` when building a dedicated image. For example,
+`make image BOOT_COMMAND='/bin/gui /tmp/notes.txt'` starts the editor
+after device and console setup. The executable and any input files must
+already be included in the image. This initial process runs before login
+with the boot session's privileges. Use this option for a trusted application.
+
+The command takes an absolute guest executable path followed by arguments.
+Quotes group arguments containing spaces. SmallOS passes these directly to
+the program. On exit or a load failure, the OS proceeds to normal login
+and its existing emergency-shell fallback. An empty `BOOT_COMMAND` starts
+the normal login sequence. Changing the setting and rebuilding regenerates
+the kernel configuration.
+
 ## Automated Guest Test
 
 `make test` boots the finished image headlessly, verifies the boot

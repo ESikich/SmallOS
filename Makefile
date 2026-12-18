@@ -26,6 +26,7 @@ BOOT_VBE_DIAG ?= 1
 BOOT_VBE_RELAXED ?= 0
 BOOT_RAMDISK_FALLBACK ?= never
 BOOT_SKIP_USB_STORAGE ?= 0
+BOOT_COMMAND ?=
 ifneq ($(filter $(DISPLAY_BACKEND),auto vga),$(DISPLAY_BACKEND))
 $(error DISPLAY_BACKEND must be one of: auto vga)
 endif
@@ -614,6 +615,12 @@ $(OBJ_DIR)/boot/%.o: $(BOOT_DIR)/%.asm | dirs
 
 $(OBJ_DIR)/kernel/%.o: $(KERNEL_DIR)/%.asm | dirs
 	$(ASM) -f elf32 $< -o $@
+
+$(GEN_DIR)/boot_command.h: export SMALLOS_BOOT_COMMAND := $(BOOT_COMMAND)
+$(GEN_DIR)/boot_command.h: tools/gen_boot_command.py FORCE | dirs
+	$(PYTHON3) $< $@
+
+$(OBJ_DIR)/kernel/kernel.o: $(GEN_DIR)/boot_command.h
 
 $(OBJ_DIR)/kernel/%.o: $(KERNEL_DIR)/%.c Makefile $(KERNEL_CONFIG_STAMP) | dirs
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(KERNEL_CFLAGS) $(DEPFLAGS) -MF $(@:.o=.d) -c $< -o $@

@@ -6,6 +6,7 @@
 #include "idt.h"
 #include "memory.h"
 #include "boot_info.h"
+#include "boot_command.h"
 #include "pmm.h"
 #include "input.h"
 #include "paging.h"
@@ -1018,9 +1019,15 @@ static void boot_sequence_task_main(void) {
      * all boot/HID diagnostics are captured before the first prompt appears.
      */
     char* login_argv[] = { "login", 0 };
-    process_t* login_proc = elf_run_named_suspended("bin/login", 1, login_argv);
+    process_t* boot_app = 0;
+    if (boot_argv[0]) {
+        int argc = sizeof(boot_argv) / sizeof(boot_argv[0]) - 1;
+        boot_app = elf_run_named_suspended(boot_argv[0] + 1, argc, boot_argv);
+        if (!boot_app) boot_splash_warn("boot command unavailable; trying login");
+    }
+    process_t* login_proc = boot_app ? 0 : elf_run_named_suspended("bin/login", 1, login_argv);
     process_t* fallback_shell_proc = 0;
-    if (!login_proc) {
+    if (!boot_app && !login_proc) {
         char* fallback_shell_argv[] = { "shell", 0 };
         fallback_shell_proc = elf_run_named_suspended("bin/shell", 1, fallback_shell_argv);
     }
@@ -1050,7 +1057,15 @@ static void boot_sequence_task_main(void) {
     terminal_print_welcome_summary();
 
     for (;;) {
-        if (login_proc) {
+        if (boot_app) {
+            terminal_puts("Starting boot command ");
+            terminal_puts(boot_argv[0]);
+            terminal_putc('\n');
+            process_set_foreground(boot_app);
+            boot_app->state = PROCESS_STATE_RUNNING;
+            process_wait(boot_app);
+            boot_app = 0;
+        } else if (login_proc) {
             terminal_puts("Launching login\n");
             /*
              * Install the console reader before releasing the suspended login.
