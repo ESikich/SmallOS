@@ -77,26 +77,26 @@ static int input_try_merge_mouse_motion(const sys_input_event_t* ev) {
     last->abs_x = ev->abs_x;
     last->abs_y = ev->abs_y;
     last->buttons = ev->buttons;
-    input_wake_waiter();
     return 1;
 }
 
-static void input_push_event(const sys_input_event_t* ev) {
-    if (!ev) return;
-
-    if (input_try_merge_mouse_motion(ev)) {
-        return;
+static void input_push_event(sys_input_event_t* ev) {
+    /* USB delivers from a task; PS/2 delivers from an interrupt. Publish
+     * the event and wake its reader as one queue operation in either case. */
+    unsigned int flags = irq_save();
+    ev->ticks = timer_get_ticks();
+    ev->sequence = ++s_sequence;
+    if (!input_try_merge_mouse_motion(ev)) {
+        if (s_count >= INPUT_QUEUE_SIZE) {
+            s_tail = (s_tail + 1u) % INPUT_QUEUE_SIZE;
+            s_count--;
+        }
+        s_queue[s_head] = *ev;
+        s_head = (s_head + 1u) % INPUT_QUEUE_SIZE;
+        s_count++;
     }
-
-    if (s_count >= INPUT_QUEUE_SIZE) {
-        s_tail = (s_tail + 1u) % INPUT_QUEUE_SIZE;
-        s_count--;
-    }
-
-    s_queue[s_head] = *ev;
-    s_head = (s_head + 1u) % INPUT_QUEUE_SIZE;
-    s_count++;
     input_wake_waiter();
+    irq_restore(flags);
 }
 
 void input_init(void) {
@@ -122,6 +122,15 @@ void input_clear_events(void) {
     irq_restore(flags);
 }
 
+#ifdef WYSE_NES_PAD
+void input_push_pad_state(unsigned buttons) {
+    sys_input_event_t event={0};
+    event.type=SYS_INPUT_TYPE_NES_PAD;
+    event.buttons=buttons;
+    input_push_event(&event);
+}
+#endif
+
 void input_push_key_event(key_event_t ev) {
     sys_input_event_t out;
 
@@ -129,8 +138,6 @@ void input_push_key_event(key_event_t ev) {
 
     k_memset(&out, 0, sizeof(out));
     out.type = SYS_INPUT_TYPE_KEY;
-    out.ticks = timer_get_ticks();
-    out.sequence = ++s_sequence;
     out.key = (unsigned int)ev.key;
     out.ascii = (unsigned int)(unsigned char)ev.ascii;
     if (ev.pressed) out.flags |= SYS_INPUT_KEY_PRESSED;
@@ -156,8 +163,6 @@ void input_push_mouse_abs_event(int dx, int dy, int wheel,
     k_memset(&out, 0, sizeof(out));
     out.type = SYS_INPUT_TYPE_MOUSE;
     out.flags = SYS_INPUT_MOUSE_ABSOLUTE;
-    out.ticks = timer_get_ticks();
-    out.sequence = ++s_sequence;
     out.dx = dx;
     out.dy = dy;
     out.wheel = wheel;
@@ -178,8 +183,6 @@ void input_push_mouse_event(int dx, int dy, int wheel,
 
     k_memset(&out, 0, sizeof(out));
     out.type = SYS_INPUT_TYPE_MOUSE;
-    out.ticks = timer_get_ticks();
-    out.sequence = ++s_sequence;
     out.dx = dx;
     out.dy = dy;
     out.wheel = wheel;

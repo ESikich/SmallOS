@@ -5,6 +5,9 @@
 #include "../kernel/paging.h"
 #include "../kernel/pmm.h"
 #include "../kernel/timer.h"
+#ifdef WYSE_USB_SESSION
+#include "puff.h"
+#endif
 
 #define SECTOR_SIZE          512u
 #define EXT2_BLOCK_SIZE      4096u
@@ -128,6 +131,114 @@ static u8* s_ramdisk = 0;
 static u32 s_ramdisk_size = 0;
 static int s_use_boot_ramdisk = 0;
 static block_device_t* s_block_dev = 0;
+#ifdef WYSE_USB_SESSION
+/* This filesystem has fixed 4 KiB blocks. Keep the boot stick immutable
+ * and give the guest the same writable session it had with a boot ramdisk. */
+static u8* s_session_pages[EXT2_TOTAL_BLOCKS];
+static int s_usb_session;
+static const u32* s_recovery_offsets;
+#define RECOVERY_GROUP_PAGES 8u
+#define RECOVERY_MAX_GROUPS (EXT2_TOTAL_BLOCKS / RECOVERY_GROUP_PAGES)
+static const unsigned short* s_recovery_slots;
+static u8* s_recovery_groups[RECOVERY_MAX_GROUPS];
+
+static int read_group_page(unsigned short slot, u8* page) {
+    if (slot == 0xFFFFu) {
+        k_memset(page, 0, EXT2_BLOCK_SIZE);
+        return 1;
+    }
+    u32 group = slot / RECOVERY_GROUP_PAGES;
+    u8* decoded = s_recovery_groups[group];
+    if (!decoded) {
+        u32 phys = pmm_alloc_contiguous_frames(RECOVERY_GROUP_PAGES);
+        if (!phys) return 0;
+        decoded = (u8*)paging_phys_to_kernel_virt(phys);
+        u32 start = s_recovery_offsets[group];
+        u32 size = s_recovery_offsets[group + 1] - start;
+        unsigned long in = size, out = RECOVERY_GROUP_PAGES * EXT2_BLOCK_SIZE;
+        if (puff(decoded, &out, s_ramdisk + start, &in) ||
+            in != size || out != RECOVERY_GROUP_PAGES * EXT2_BLOCK_SIZE) {
+            pmm_free_contiguous_frames(phys, RECOVERY_GROUP_PAGES);
+            return 0;
+        }
+        if (!__sync_bool_compare_and_swap(&s_recovery_groups[group], 0, decoded)) {
+            pmm_free_contiguous_frames(phys, RECOVERY_GROUP_PAGES);
+            decoded = s_recovery_groups[group];
+        }
+    }
+    k_memcpy(page, decoded + (slot % RECOVERY_GROUP_PAGES) * EXT2_BLOCK_SIZE, EXT2_BLOCK_SIZE);
+    return 1;
+}
+
+static int read_session_block(u32 block, u8* page) {
+    if (!s_recovery_offsets) {
+        return block_read(s_block_dev, s_ext2_lba + block * EXT2_SECTORS_PER_BLOCK,
+                          EXT2_SECTORS_PER_BLOCK, page);
+    }
+    if (s_recovery_slots) return read_group_page(s_recovery_slots[block], page);
+    u32 begin = s_recovery_offsets[block];
+    u32 end = s_recovery_offsets[block + 1];
+    if (end == begin) {
+        k_memset(page, 0, EXT2_BLOCK_SIZE);
+        return 1;
+    }
+    unsigned long input = end - begin;
+    unsigned long output = EXT2_BLOCK_SIZE;
+    return puff(page, &output, s_ramdisk + begin, &input) == 0 &&
+           output == EXT2_BLOCK_SIZE && input == end - begin;
+}
+
+static int use_recovery_volume(void) {
+    if (s_ramdisk_size < 12) return 0;
+    const unsigned short* slots = 0;
+    u32 entries = EXT2_TOTAL_BLOCKS;
+    u32 offset_pos = 8;
+    if (k_starts_with((const char*)s_ramdisk, "WYSEGRP1")) {
+        entries = ((const u32*)s_ramdisk)[2];
+        if (!entries || entries > RECOVERY_MAX_GROUPS) return 0;
+        slots = (const unsigned short*)(s_ramdisk + 12);
+        offset_pos = 12 + EXT2_TOTAL_BLOCKS * sizeof(*slots);
+    } else if (!k_starts_with((const char*)s_ramdisk, "WYSEEXT2")) {
+        return 0;
+    }
+    u32 table_end = offset_pos + (entries + 1) * sizeof(u32);
+    if (table_end > s_ramdisk_size) return 0;
+    const u32* offsets = (const u32*)(s_ramdisk + offset_pos);
+    if (offsets[0] != table_end) return 0;
+    for (u32 i = 0; i < entries; i++) {
+        if (offsets[i+1] < offsets[i] || offsets[i+1] > s_ramdisk_size) return 0;
+    }
+    if (slots) {
+        for (u32 i = 0; i < EXT2_TOTAL_BLOCKS; i++) {
+            if (slots[i] != 0xFFFFu && slots[i] >= entries * RECOVERY_GROUP_PAGES) return 0;
+        }
+    }
+    s_recovery_slots = slots;
+    s_recovery_offsets = offsets;
+    s_usb_session = 1;
+    s_ext2_sectors = EXT2_TOTAL_BLOCKS * EXT2_SECTORS_PER_BLOCK;
+    return 1;
+}
+
+static u8* session_page(u32 block, const u8* initial) {
+    if (block >= EXT2_TOTAL_BLOCKS) return 0;
+    u8* page = s_session_pages[block];
+    if (page) return page;
+    u32 phys = pmm_alloc_frame();
+    if (!phys) return 0;
+    page = (u8*)paging_phys_to_kernel_virt(phys);
+    if (initial) {
+        k_memcpy(page, initial, EXT2_BLOCK_SIZE);
+    } else if (!read_session_block(block, page)) {
+        pmm_free_frame(phys);
+        return 0;
+    }
+    if (!__sync_bool_compare_and_swap(&s_session_pages[block], 0, page)) {
+        pmm_free_frame(phys);
+    }
+    return s_session_pages[block];
+}
+#endif
 static u8* s_load_buf = 0;
 
 static u8* s_sector = 0;
@@ -249,6 +360,16 @@ static u32 abs_lba_for_block(u32 block) {
 }
 
 static int read_block(u32 block, u8* out) {
+#ifdef WYSE_USB_SESSION
+    if (s_recovery_slots && block < EXT2_TOTAL_BLOCKS && !s_session_pages[block])
+        return read_group_page(s_recovery_slots[block], out);
+    if (s_usb_session) {
+        u8* page = session_page(block, 0);
+        if (!page) return 0;
+        k_memcpy(out, page, EXT2_BLOCK_SIZE);
+        return 1;
+    }
+#endif
     if (s_ramdisk) {
         u32 offset = block * EXT2_BLOCK_SIZE;
         if (offset > s_ramdisk_size || s_ramdisk_size - offset < EXT2_BLOCK_SIZE) {
@@ -265,6 +386,14 @@ static int read_block(u32 block, u8* out) {
 }
 
 static int write_block(u32 block, const u8* data) {
+#ifdef WYSE_USB_SESSION
+    if (s_usb_session) {
+        u8* page = session_page(block, data);
+        if (!page) return 0;
+        k_memcpy(page, data, EXT2_BLOCK_SIZE);
+        return 1;
+    }
+#endif
     if (s_ramdisk) {
         u32 offset = block * EXT2_BLOCK_SIZE;
         if (offset > s_ramdisk_size || s_ramdisk_size - offset < EXT2_BLOCK_SIZE) {
@@ -284,6 +413,15 @@ static int write_blocks(u32 first_block, u32 block_count, const u8* data) {
     u32 sectors = block_count * EXT2_SECTORS_PER_BLOCK;
 
     if (block_count == 0u) return 1;
+#ifdef WYSE_USB_SESSION
+    if (s_usb_session) {
+        if (first_block >= EXT2_TOTAL_BLOCKS || block_count > EXT2_TOTAL_BLOCKS - first_block) return 0;
+        for (u32 i = 0; i < block_count; i++) {
+            if (!write_block(first_block + i, data + i * EXT2_BLOCK_SIZE)) return 0;
+        }
+        return 1;
+    }
+#endif
     if (s_ramdisk) {
         u32 offset = first_block * EXT2_BLOCK_SIZE;
         u32 bytes = block_count * EXT2_BLOCK_SIZE;
@@ -1642,10 +1780,16 @@ static int dirent_name_to_buf(const ext2_dirent_t* de, char* out, u32 out_size, 
 }
 
 int ext2_is_read_only(void) {
+#ifdef WYSE_USB_SESSION
+    if (s_usb_session) return 0;
+#endif
     return !s_ramdisk && s_block_dev && s_block_dev->read_only;
 }
 
 block_device_t* ext2_block_device(void) {
+#ifdef WYSE_USB_SESSION
+    if (s_usb_session) return 0;
+#endif
     return s_ramdisk ? 0 : s_block_dev;
 }
 
@@ -1663,6 +1807,29 @@ void ext2_use_block_device(block_device_t* dev) {
 }
 
 int ext2_init(void) {
+#ifdef WYSE_USB_SESSION
+    /* Even block zero may have been cached by an unsuccessful USB mount. */
+    if (s_usb_session) {
+        for (u32 i = 0; i < EXT2_TOTAL_BLOCKS; i++) {
+            if (s_session_pages[i]) {
+                pmm_free_frame(paging_kernel_virt_to_phys(s_session_pages[i]));
+                s_session_pages[i] = 0;
+            }
+        }
+    }
+    s_usb_session = 0;
+    if (s_recovery_slots) {
+        for (u32 i = 0; i < RECOVERY_MAX_GROUPS; i++) {
+            if (s_recovery_groups[i]) {
+                pmm_free_contiguous_frames(paging_kernel_virt_to_phys(s_recovery_groups[i]),
+                                           RECOVERY_GROUP_PAGES);
+                s_recovery_groups[i] = 0;
+            }
+        }
+        s_recovery_slots = 0;
+    }
+    s_recovery_offsets = 0;
+#endif
     s_initialised = 0;
     s_bitmaps_loaded = 0;
     s_block_bitmap_dirty = 0;
@@ -1679,6 +1846,12 @@ int ext2_init(void) {
         s_ramdisk_size = boot_info_ramdisk_size();
         s_ext2_lba = 0;
         s_ext2_sectors = s_ramdisk_size / SECTOR_SIZE;
+#ifdef WYSE_USB_SESSION
+        if (!use_recovery_volume() && s_ramdisk_size != EXT2_TOTAL_BLOCKS * EXT2_BLOCK_SIZE) {
+            terminal_puts("ext2: invalid BIOS recovery image\n");
+            return 0;
+        }
+#endif
     } else {
         s_ramdisk = 0;
         s_ramdisk_size = 0;
@@ -1715,6 +1888,14 @@ int ext2_init(void) {
             terminal_puts("ext2: partition entry not populated\n");
             return 0;
         }
+#ifdef WYSE_USB_SESSION
+        if (s_block_dev->read_only) {
+            if (s_ext2_sectors < EXT2_TOTAL_BLOCKS * EXT2_SECTORS_PER_BLOCK ||
+                s_ext2_lba > s_block_dev->sector_count ||
+                s_ext2_sectors > s_block_dev->sector_count - s_ext2_lba) return 0;
+            s_usb_session = 1;
+        }
+#endif
     }
 
     if (!ext2_alloc_scratch_buffers()) {
@@ -1746,6 +1927,9 @@ int ext2_init(void) {
     s_initialised = 1;
     terminal_puts("ext2: ok  ");
     if (s_ramdisk) {
+#ifdef WYSE_USB_SESSION
+        if (s_recovery_offsets) terminal_puts("BIOS recovery ");
+#endif
         terminal_puts("ramdisk=");
         terminal_put_uint(s_ramdisk_size / 1024u);
         terminal_puts(" KB");

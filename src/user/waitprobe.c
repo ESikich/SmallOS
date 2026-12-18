@@ -3,12 +3,15 @@
 #include "signal.h"
 #include "sys/wait.h"
 #include "errno.h"
+#include <stdio.h>
 
 static int failures = 0;
 
 static void check(const char* label, int ok) {
-    u_puts(label);
-    u_puts(ok ? ": PASS\n" : ": FAIL\n");
+    /* The child also writes to the console. Keep each result in one write. */
+    char line[64];
+    snprintf(line, sizeof(line), "%s: %s\n", label, ok ? "PASS" : "FAIL");
+    u_puts(line);
     if (!ok) failures++;
 }
 

@@ -7,6 +7,7 @@
 
 #define SYS_INPUT_TYPE_KEY   1u
 #define SYS_INPUT_TYPE_MOUSE 2u
+#define SYS_INPUT_TYPE_NES_PAD 3u /* buttons: A,B,Select,Start,Up,Down,Left,Right */
 
 #define SYS_INPUT_FLAG_NONBLOCK 0x01u
 

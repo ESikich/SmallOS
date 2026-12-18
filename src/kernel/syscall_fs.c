@@ -1,4 +1,7 @@
 #include "syscall_internal.h"
+#ifdef WYSE_ROM_VOLUME
+#include "rom-volume.h"
+#endif
 #include "idt.h"
 #include "kalloc.h"
 #include "klib.h"
@@ -376,6 +379,9 @@ static int virtual_path_is_dir(const char* path) {
     char translated[PROCESS_FD_NAME_MAX];
 
     path = virtual_effective_path(path, translated, sizeof(translated));
+#ifdef WYSE_ROM_VOLUME
+    if (rom_volume_active() && path_eq(path, "roms")) return 1;
+#endif
     if (path_eq(path, "proc") || path_eq(path, "proc/net") ||
         path_eq(path, "dev") || path_eq(path, "dev/fd") ||
         path_eq(path, "dev/pts")) {
@@ -501,6 +507,9 @@ static unsigned int virtual_build_proc_content(const char* path,
     }
     if (path_eq(path, "proc/filesystems")) {
         vbuf_puts(out, cap, &pos, "nodev\tproc\nnodev\tdevtmpfs\next2\n");
+#ifdef WYSE_ROM_VOLUME
+        vbuf_puts(out, cap, &pos, "ustar\n");
+#endif
         return pos;
     }
     if (path_eq(path, "proc/net/dev")) {
@@ -647,6 +656,10 @@ static int virtual_path_exists(const char* path,
     if (!path) return 0;
     if (virtual_path_is_dir(path)) {
         is_dir = 1;
+#ifdef WYSE_ROM_VOLUME
+    } else if (rom_volume_stat(path, &size)) {
+        type = PROCESS_VIRTUAL_CARTRIDGE;
+#endif
     } else if (virtual_path_is_dev(path, &type)) {
         size = 0;
     } else if (!virtual_path_regular_size(path, &size)) {
@@ -1133,6 +1146,11 @@ static int virtual_dirent_at(const char* path,
     if (!path || !out_name || out_name_size == 0u) return 0;
     path = virtual_effective_path(path, translated, sizeof(translated));
 
+#ifdef WYSE_ROM_VOLUME
+    if (rom_volume_active() && path_eq(path, "roms")) {
+        name = rom_volume_entry(index);
+    } else
+#endif
     if (path_eq(path, "proc")) {
         unsigned int proc_count = sizeof(proc_entries) / sizeof(proc_entries[0]);
         if (index < proc_count) {
@@ -1935,17 +1953,36 @@ int sys_mount_impl(const char* source,
     rc = copy_user_cstr(kfstype, sizeof(kfstype), fstype);
     if (rc < 0) return rc;
 
-    if (!mount_fstype_supported(kfstype)) return -EINVAL;
+#ifdef WYSE_ROM_VOLUME
+    int cartridges = path_eq(kfstype, "ustar");
+    if (cartridges && (!source || !path_eq(ksource, "romlib") || !path_eq(ktarget, "roms") ||
+                       !(flags & SYS_MOUNT_MS_RDONLY))) return -EINVAL;
+#else
+    int cartridges = 0;
+#endif
+    if (!cartridges && !mount_fstype_supported(kfstype)) return -EINVAL;
     if (mount_find_exact(ktarget)) return -EBUSY;
     if (!vfs_stat_info(ktarget, &info)) {
         return path_lookup_errno(ktarget);
     }
     if (!info.is_dir) return -ENOTDIR;
     if (path_eq(kfstype, "ext2")) return -ENOSYS;
-    if (!mount_pseudo_for_fstype(kfstype)) return -EINVAL;
+    if (!cartridges && !mount_pseudo_for_fstype(kfstype)) return -EINVAL;
 
     slot = mount_alloc_slot();
     if (!slot) return -ENFILE;
+#ifdef WYSE_ROM_VOLUME
+    if (cartridges) {
+        rc = rom_volume_mount();
+        if (rc < 0) return rc;
+        /* Storage discovery can yield. Recheck the table before publishing. */
+        slot = mount_alloc_slot();
+        if (!slot || mount_find_exact(ktarget)) {
+            rom_volume_unmount();
+            return slot ? -EBUSY : -ENFILE;
+        }
+    }
+#endif
     k_memset(slot, 0, sizeof(*slot));
     slot->used = 1u;
     slot->dynamic = 1u;
@@ -1976,6 +2013,9 @@ int sys_umount2_impl(const char* target, unsigned int flags) {
     if (!mnt) return -EINVAL;
     if (!mnt->dynamic) return -EBUSY;
     if (mount_target_busy(mnt)) return -EBUSY;
+#ifdef WYSE_ROM_VOLUME
+    if (path_eq(mnt->fstype, "ustar")) rom_volume_unmount();
+#endif
     k_memset(mnt, 0, sizeof(*mnt));
     return 0;
 }

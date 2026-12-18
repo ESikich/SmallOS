@@ -781,7 +781,8 @@ static void boot_mount_ext2(int ata_ready) {
                 __asm__ __volatile__("cli");
                 boot_pic_timer_only_end(pic_masks);
                 if (usb_dev->read_only) {
-                    boot_puts("usb: storage read-only\n");
+                    boot_puts(ext2_is_read_only() ? "usb: storage read-only\n" :
+                              "usb: session writes stay in RAM\n");
                 }
                 boot_splash_pass("ext2: volume mounted from USB");
                 return;
@@ -902,14 +903,23 @@ static void kernel_selfcheck(void) {
                        "kernel stack pointer is outside the boot stack page");
 }
 
-static void boot_show_splash(void) {
-    char* splash_argv[] = { "bootsplash", "boot/splash.bmp", 0 };
+static int boot_show_splash(void) {
+#ifndef SMALLOS_BOOT_SPLASH_PATH
+#define SMALLOS_BOOT_SPLASH_PATH "boot/splash.bmp"
+#endif
+    char* splash_argv[] = { "bootsplash", SMALLOS_BOOT_SPLASH_PATH, 0 };
     process_t* splash_proc = elf_run_named("bin/bootsplash", 2, splash_argv);
 
     if (splash_proc) {
         process_claim_for_wait(splash_proc);
-        process_wait(splash_proc);
+        if (process_wait(splash_proc) == 0) {
+            boot_log_only_puts("boot: splash displayed\n");
+            return 1;
+        } else {
+            boot_splash_warn("splash: image could not be displayed");
+        }
     }
+    return 0;
 }
 
 static void boot_start_user_services(void) {
@@ -1006,6 +1016,13 @@ static void boot_services_task_main(void) {
 static void boot_sequence_task_main(void) {
     boot_mount_ext2(s_boot_ata_ready);
     s_boot_log_fs_ready = 1;
+    __asm__ __volatile__("sti");
+#ifdef WYSE_MINIMAL
+    int splash_visible = 0;
+#else
+    int splash_visible = boot_show_splash();
+#endif
+    unsigned int splash_tick = timer_get_ticks();
     random_mix_seed_file("etc/random-seed");
     boot_log_save();
     __asm__ __volatile__("sti");
@@ -1032,7 +1049,6 @@ static void boot_sequence_task_main(void) {
         fallback_shell_proc = elf_run_named_suspended("bin/shell", 1, fallback_shell_argv);
     }
 
-    boot_show_splash();
     s_boot_splash_ready = 1;
 
     boot_print_hardware_diag_summary();
@@ -1052,6 +1068,10 @@ static void boot_sequence_task_main(void) {
 
     boot_log_save();
     boot_log_capture_end();
+    while (splash_visible &&
+           timer_get_ticks() - splash_tick < timer_ms_to_ticks_round_up(500)) {
+        __asm__ __volatile__("sti; hlt");
+    }
     terminal_set_display_enabled(1);
     terminal_clear();
     terminal_print_welcome_summary();
@@ -1063,7 +1083,12 @@ static void boot_sequence_task_main(void) {
             terminal_putc('\n');
             process_set_foreground(boot_app);
             boot_app->state = PROCESS_STATE_RUNNING;
-            process_wait(boot_app);
+            int status = process_wait(boot_app);
+            if (status != 0) {
+                terminal_puts("Boot command exited with status ");
+                terminal_put_hex((unsigned int)status);
+                terminal_putc('\n');
+            }
             boot_app = 0;
         } else if (login_proc) {
             terminal_puts("Launching login\n");
@@ -1203,6 +1228,7 @@ void kernel_main(void) {
      * NIC — bind to a supported Ethernet adapter and set up packet IO before
      * the network stack requests DHCP.
      */
+#ifndef WYSE_MINIMAL
     int nic_ready = nic_init();
     if (nic_ready) {
         boot_splash_pass("nic: Ethernet adapter ready");
@@ -1241,6 +1267,7 @@ void kernel_main(void) {
         boot_splash_warn("services: async task unavailable");
     }
 
+#endif
     process_t* boot_proc = process_create_kernel_task("bootseq", boot_sequence_task_main);
 
     if (!boot_proc) {

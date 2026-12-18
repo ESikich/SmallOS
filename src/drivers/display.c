@@ -5,6 +5,7 @@
 #include "../kernel/process.h"
 
 static process_t* s_display_owner = 0;
+static int s_restore_console;
 
 int display_available(void) {
     unsigned int width = 0;
@@ -26,7 +27,7 @@ int display_acquire(process_t* owner) {
     }
 
     if (!s_display_owner) {
-        terminal_set_display_enabled(0);
+        s_restore_console = terminal_set_display_enabled(0);
     }
     s_display_owner = owner;
     return 1;
@@ -39,8 +40,8 @@ void display_release(process_t* owner) {
 
     s_display_owner = 0;
     fb_console_reset_scanout();
-    terminal_set_display_enabled(1);
-    terminal_clear();
+    terminal_set_display_enabled(s_restore_console);
+    if (s_restore_console) terminal_clear();
 }
 
 int display_get_info(display_info_t* out) {

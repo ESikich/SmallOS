@@ -40,6 +40,7 @@
 #define ATA_CMD_WRITE_SECTORS 0x30u
 #define ATA_CMD_READ_DMA      0xC8u
 #define ATA_CMD_WRITE_DMA     0xCAu
+#define ATA_CMD_IDENTIFY      0xECu
 
 /* How many status reads to spin before declaring a timeout */
 #define ATA_TIMEOUT   100000u
@@ -353,6 +354,18 @@ int ata_init(void) {
         return 0;
     }
 
+    /* Probe the master the sector routines actually use. Reset alone also
+     * succeeds on empty channels and on channels with only an ATAPI drive. */
+    outb(ATA_DRIVE, 0xA0u);
+    ata_400ns_delay();
+    outb(ATA_COMMAND, ATA_CMD_IDENTIFY);
+    ata_400ns_delay();
+    unsigned char status = inb(ATA_STATUS);
+    if (status == 0u || status == 0xFFu || !ata_poll_bsy() || !ata_poll_drq()) {
+        terminal_puts("ata: no primary ATA disk\n");
+        return 0;
+    }
+    for (unsigned int word = 0; word < 256; word++) (void)inw(ATA_DATA);
     terminal_puts("ata: ready\n");
     ata_dma_try_init();
     return 1;

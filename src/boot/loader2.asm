@@ -54,8 +54,8 @@ MBR_PARTITION_SIZE_OFFSET  equ 12
 KERNEL_PARTITION_INDEX     equ 0
 EXT2_PARTITION_INDEX       equ 1
 RAMDISK_PHYS               equ 0x00800000
-RAMDISK_BOUNCE_SEG         equ 0x5000
-RAMDISK_BOUNCE_PHYS        equ 0x00050000
+RAMDISK_BOUNCE_SEG         equ 0x7000
+RAMDISK_BOUNCE_PHYS        equ RAMDISK_BOUNCE_SEG * 16
 EXT2_SECTORS_PER_BLOCK     equ 8
 EXT2_BLOCK_BITMAP_SECTOR   equ 16
 
@@ -91,10 +91,10 @@ start:
     test cx, 0x0001
     jz .no_ext
 
+    mov [DISK_EDD_VERSION], ah
     mov si, ext_ok_msg
     call print_string
     mov byte [DISK_USE_LBA], 1
-    mov [DISK_EDD_VERSION], ah
     call read_edd_parameters
     call read_chs_geometry
     call print_drive_diag
@@ -116,7 +116,19 @@ start:
     call print_string
 
     call enable_a20
-%if RAMDISK_FALLBACK_POLICY == 1
+%ifdef WYSE_RECOVERY_SECTORS
+    ; Sample the BIOS keyboard without adding a boot-menu timeout.
+    mov ah, 0x02
+    int 0x16
+    test al, 3
+    jz .with_recovery
+    mov si, native_boot_msg
+    call print_string
+    jmp .after_recovery
+.with_recovery:
+    call load_ramdisk
+.after_recovery:
+%elif RAMDISK_FALLBACK_POLICY == 1
     call load_ramdisk
 %elif RAMDISK_FALLBACK_POLICY == 2
     cmp byte [DISK_IS_USB], 0
@@ -311,9 +323,8 @@ chs_read_sector:
     mov ax, LOADER2_SEGMENT
     mov fs, ax
     mov gs, ax
-    xor ax, ax
-    mov dl, [BOOT_DRIVE]
-    int 0x13
+    mov bp, 2
+.read:
     mov ax, [CHS_CYLINDER]
     cmp ax, 1023
     ja disk_error
@@ -327,13 +338,34 @@ chs_read_sector:
     mov dl, [BOOT_DRIVE]
     mov ah, 0x02
     mov al, [dap_count]
+    push ds
+    push es
+    push bx
+    push bp
     int 0x13
+    pop bp
+    pop bx
+    pop es
+    pop ds
+    jnc .done
     mov [DISK_ERROR_CODE], ah
+    dec bp
+    jz disk_error
+    pusha
+    push ds
+    push es
+    xor ax, ax
+    mov dl, [BOOT_DRIVE]
+    int 0x13
+    pop es
+    pop ds
+    popa
+    jmp .read
+.done:
     pop gs
     pop fs
     pop es
     pop ds
-    jc disk_error
     popad
     ret
 
@@ -395,9 +427,7 @@ load_kernel:
     mov cx, dx
     cmp byte [DISK_USE_LBA], 0
     jne .cap_lba
-    cmp cx, 1
-    jbe .chunk_ok
-    mov cx, 1
+    call chs_cap_track_chunk
     jmp .chunk_ok
 .cap_lba:
     cmp cx, KERNEL_READ_CHUNK
@@ -423,7 +453,7 @@ load_kernel:
     pop bx
     cmp byte [DISK_USE_LBA], 0
     jne .read_done
-    call copy_kernel_bounce_sector
+    call copy_kernel_bounce_chunk
 .read_done:
 
     add eax, ecx
@@ -443,6 +473,20 @@ load_ramdisk:
     call print_string
     mov eax, [RAMDISK_LBA]
     mov edx, [RAMDISK_SECTORS]
+%ifdef WYSE_RECOVERY_SECTORS
+%if WYSE_RECOVERY_SECTORS <= 0 || WYSE_RECOVERY_SECTORS > 65535
+%error Invalid Wyse recovery archive size
+%endif
+    ; Packed recovery follows the ordinary ext2 partition on disk.
+    add eax, edx
+    mov [RAMDISK_LBA], eax
+    mov edx, WYSE_RECOVERY_SECTORS
+    mov [RAMDISK_SECTORS], edx
+    mov [RAMDISK_PRELOAD_SECTORS], edx
+    call probe_high_ramdisk_read
+    mov eax, [RAMDISK_LBA]
+    mov edx, [RAMDISK_PRELOAD_SECTORS]
+%else
     test edx, edx
     jz disk_error
     call probe_high_ramdisk_read
@@ -450,6 +494,7 @@ load_ramdisk:
 
     mov eax, [RAMDISK_LBA]
     mov edx, [RAMDISK_PRELOAD_SECTORS]
+%endif
     mov ebx, RAMDISK_PHYS
     mov dword [RAMDISK_SECTORS_READ], 0
     mov dword [RAMDISK_NEXT_DOT], 2048
@@ -746,7 +791,7 @@ copy_ramdisk_chunk:
     pop eax
     ret
 
-copy_kernel_bounce_sector:
+copy_kernel_bounce_chunk:
     pusha
     push ds
     push es
@@ -756,7 +801,7 @@ copy_kernel_bounce_sector:
     mov es, ax
     xor si, si
     xor di, di
-    mov cx, 256
+    shl cx, 8              ; 256 words per sector
     cld
     rep movsw
     pop es
@@ -1365,7 +1410,12 @@ no_ext_msg           db "NO LBA; CHS fallback ", 0
 forced_chs_msg       db "FORCE CHS ", 0
 loader_msg           db "Loading kernel... ", 0
 kernel_loaded_msg    db "done", 13, 10, 0
+%ifdef WYSE_RECOVERY_SECTORS
+ramdisk_preload_msg  db "Reading compressed BIOS recovery... ", 0
+native_boot_msg      db "Native disk boot (Shift)", 13, 10, 0
+%else
 ramdisk_preload_msg  db "Preloading ext2 fallback... ", 0
+%endif
 ramdisk_direct_msg   db "direct ", 0
 ramdisk_loaded_msg   db "done", 13, 10, 0
 disk_msg             db "Disk err!", 0

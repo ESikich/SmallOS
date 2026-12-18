@@ -1,5 +1,6 @@
 #include "syscall_internal.h"
 #include "klib.h"
+#include "path_normalize.h"
 #include "paging.h"
 #include "process.h"
 #include "scheduler.h"
@@ -10,103 +11,8 @@ int path_is_sep(char c) {
     return c == '/' || c == '\\';
 }
 
-static int path_add_component(char comps[][32], int* count, const char* component) {
-    if (*count >= 16) {
-        return 0;
-    }
-
-    int len = 0;
-    while (component[len] != '\0') {
-        if (len >= 31) {
-            return 0;
-        }
-        len++;
-    }
-
-    for (int i = 0; i < len; i++) {
-        comps[*count][i] = component[i];
-    }
-    comps[*count][len] = '\0';
-    (*count)++;
-    return 1;
-}
-
 int path_build_from(const char* base, const char* path, char* out, unsigned int out_size) {
-    char comps[16][32];
-    const char* sources[2];
-    int source_count = 0;
-    int count = 0;
-
-    if (!path || !out || out_size == 0) {
-        return 0;
-    }
-
-    if (base && base[0] != '\0' && !path_is_sep(path[0])) {
-        sources[source_count++] = base;
-    }
-    sources[source_count++] = path;
-
-    for (int s = 0; s < source_count; s++) {
-        const char* cursor = sources[s];
-        while (*cursor) {
-            while (*cursor && path_is_sep(*cursor)) {
-                cursor++;
-            }
-            if (*cursor == '\0') {
-                break;
-            }
-
-            char component[32];
-            int len = 0;
-            while (cursor[len] && !path_is_sep(cursor[len])) {
-                if (len >= 31) {
-                    return 0;
-                }
-                component[len] = cursor[len];
-                len++;
-            }
-            component[len] = '\0';
-            cursor += len;
-
-            if (k_strcmp(component, ".")) {
-                continue;
-            }
-            if (k_strcmp(component, "..")) {
-                if (count > 0) {
-                    count--;
-                }
-                continue;
-            }
-            if (!path_add_component(comps, &count, component)) {
-                return 0;
-            }
-        }
-    }
-
-    if (count == 0) {
-        out[0] = '\0';
-        return 1;
-    }
-
-    unsigned int pos = 0;
-    for (int i = 0; i < count; i++) {
-        unsigned int len = 0;
-        while (comps[i][len] != '\0') {
-            len++;
-        }
-
-        if (pos + len + (i > 0 ? 1u : 0u) + 1u > out_size) {
-            return 0;
-        }
-        if (i > 0) {
-            out[pos++] = '/';
-        }
-        for (unsigned int j = 0; j < len; j++) {
-            out[pos++] = comps[i][j];
-        }
-    }
-    out[pos] = '\0';
-    return 1;
+    return smallos_path_join(base, path, out, out_size);
 }
 
 /* ------------------------------------------------------------------ */

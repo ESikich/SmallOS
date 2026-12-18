@@ -1,4 +1,7 @@
 #include "process.h"
+#ifdef WYSE_ROM_VOLUME
+#include "rom-volume.h"
+#endif
 #include <stddef.h>
 #include "pmm.h"
 #include "paging.h"
@@ -1451,11 +1454,14 @@ int process_fd_open_virtual(process_t* proc,
     int fd;
 
     if (!proc || !name) return -EINVAL;
-    if (size > PAGE_SIZE) return -EFBIG;
+    if (type != PROCESS_VIRTUAL_CARTRIDGE && size > PAGE_SIZE) return -EFBIG;
     if (type != PROCESS_VIRTUAL_REGULAR &&
         type != PROCESS_VIRTUAL_NULL &&
         type != PROCESS_VIRTUAL_ZERO &&
         type != PROCESS_VIRTUAL_TTY &&
+#ifdef WYSE_ROM_VOLUME
+        type != PROCESS_VIRTUAL_CARTRIDGE &&
+#endif
         type != PROCESS_VIRTUAL_URANDOM) {
         return -EINVAL;
     }
@@ -3064,6 +3070,13 @@ static int process_handle_virtual_read(fd_entry_t* ent, char* buf, unsigned int 
         len = ent->size - ent->offset;
     }
     if (len == 0u) return 0;
+#ifdef WYSE_ROM_VOLUME
+    if (obj->type == PROCESS_VIRTUAL_CARTRIDGE) {
+        int n = rom_volume_read(ent->name, ent->offset, buf, len);
+        if (n > 0) ent->offset += (unsigned)n;
+        return n;
+    }
+#endif
     if (!obj->data_frame) return -EIO;
 
     k_memcpy(buf,
