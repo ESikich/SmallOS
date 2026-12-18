@@ -173,7 +173,9 @@ typedef struct {
     unsigned int ports;
 } usb_controller_t;
 
-static ohci_hcca_t s_ohci_hcca __attribute__((aligned(256)));
+/* The frame number, done queue and interrupt table belong to one controller. */
+static ohci_hcca_t s_ohci_hccas[USB_MAX_CONTROLLERS];
+static ohci_hcca_t s_diag_hcca;
 static ohci_ed_t s_control_ed __attribute__((aligned(16)));
 static ohci_ed_t s_bulk_ed __attribute__((aligned(16)));
 static ohci_ed_t s_intr_ed __attribute__((aligned(16)));
@@ -326,14 +328,23 @@ static void usb_register_controller(const pci_device_t* dev) {
     }
 }
 
-static void ohci_bind_hcca(volatile u32* regs) {
-    k_memset(&s_ohci_hcca, 0, sizeof(s_ohci_hcca));
-    regs[OHCI_HC_HCCA / 4u] = (u32)(unsigned int)&s_ohci_hcca;
+static ohci_hcca_t* ohci_bind_hcca(volatile u32* regs) {
+    /* The standalone PCI diagnostic path can run before usb_init(). */
+    ohci_hcca_t* hcca = &s_diag_hcca;
+    for (unsigned int i = 0; i < s_usb_controller_count; i++) {
+        if (s_usb_controllers[i].regs == regs) {
+            hcca = &s_ohci_hccas[i];
+            break;
+        }
+    }
+    if (regs[OHCI_HC_HCCA / 4u] == (u32)hcca) return hcca;
+    regs[OHCI_HC_HCCA / 4u] = (u32)hcca;
     if (s_ohci_verbose) {
         terminal_puts("usbmouse: hcca=");
-        terminal_put_hex((u32)(unsigned int)&s_ohci_hcca);
+        terminal_put_hex((u32)hcca);
         terminal_putc('\n');
     }
+    return hcca;
 }
 
 static void ohci_quiet_interrupts(volatile u32* regs) {
@@ -2253,28 +2264,12 @@ static void usb_init_interrupt_ed(const usb_mouse_dev_t* dev,
     ed->next_ed = 0;
 }
 
-static volatile u32* usb_active_ohci_regs(void) {
-    if (s_usb_keyboard_active) {
-        return s_usb_keyboard_active_dev.regs;
-    }
-    if (s_usb_mouse_active) {
-        return s_usb_mouse_active_dev.regs;
-    }
-    return 0;
-}
-
-static void usb_rebuild_periodic_schedule(void) {
-    volatile u32* regs = usb_active_ohci_regs();
+static void usb_rebuild_periodic_schedule(volatile u32* regs) {
+    ohci_hcca_t* hcca = ohci_bind_hcca(regs);
     ohci_ed_t* first = 0;
     ohci_ed_t* second = 0;
 
-    if (!regs) {
-        return;
-    }
-
-    k_memset(&s_ohci_hcca, 0, sizeof(s_ohci_hcca));
-
-    if (s_usb_keyboard_active) {
+    if (s_usb_keyboard_active && s_usb_keyboard_active_dev.regs == regs) {
         first = &s_keyboard_intr_ed;
     }
     if (s_usb_mouse_active && s_usb_mouse_active_dev.regs == regs) {
@@ -2285,24 +2280,18 @@ static void usb_rebuild_periodic_schedule(void) {
         }
     }
 
-    if (!first) {
-        regs[OHCI_HC_CONTROL / 4u] =
-            regs[OHCI_HC_CONTROL / 4u] & ~OHCI_CONTROL_PLE;
-        return;
-    }
-
-    first->next_ed = second ? (u32)(unsigned int)second : 0u;
     if (second) {
         second->next_ed = 0;
     }
+    if (first) first->next_ed = (u32)second;
 
     for (unsigned int i = 0; i < 32u; i++) {
-        s_ohci_hcca.interrupt_table[i] = (u32)(unsigned int)first;
+        hcca->interrupt_table[i] = (u32)first;
     }
 
-    regs[OHCI_HC_HCCA / 4u] = (u32)(unsigned int)&s_ohci_hcca;
-    regs[OHCI_HC_CONTROL / 4u] =
-        regs[OHCI_HC_CONTROL / 4u] | OHCI_CONTROL_PLE | OHCI_CONTROL_USB_OPERATIONAL;
+    u32 control = regs[OHCI_HC_CONTROL / 4u];
+    regs[OHCI_HC_CONTROL / 4u] = first ? control | OHCI_CONTROL_PLE | OHCI_CONTROL_USB_OPERATIONAL
+                                       : control & ~OHCI_CONTROL_PLE;
 }
 
 static void usb_mouse_setup_interrupt(const usb_mouse_dev_t* dev) {
@@ -2325,8 +2314,6 @@ static void usb_mouse_setup_interrupt(const usb_mouse_dev_t* dev) {
         periodic_start = dev->regs[OHCI_HC_PERIOD_START / 4u];
     }
     (void)interval;
-    usb_rebuild_periodic_schedule();
-
     if (s_usb_mouse_log) {
         terminal_puts("usbmouse: intr setup int=");
         terminal_put_uint(interval);
@@ -2528,13 +2515,13 @@ static int usb_keyboard_poll_once(void) {
     if (s_usb_keyboard_consecutive_fail_count <= USB_HID_INTR_FAIL_RETRY_MAX) {
         s_keyboard_intr_ed.head_td &= ~OHCI_ED_HEAD_HALTED;
         usb_keyboard_queue_intr_td(&s_usb_keyboard_active_dev);
-        usb_rebuild_periodic_schedule();
+        usb_rebuild_periodic_schedule(s_usb_keyboard_active_dev.regs);
         return 0;
     }
 
     s_usb_keyboard_active = 0;
     s_usb_keyboard_consecutive_fail_count = 0;
-    usb_rebuild_periodic_schedule();
+    usb_rebuild_periodic_schedule(s_usb_keyboard_active_dev.regs);
     return -1;
 }
 
@@ -2550,15 +2537,15 @@ void usb_mouse_close(void) {
 
     old_log = s_usb_mouse_log;
     s_usb_mouse_log = s_usb_mouse_active_log;
+    s_usb_mouse_active = 0;
+    usb_rebuild_periodic_schedule(s_usb_mouse_active_dev.regs);
     if (s_usb_mouse_active_dev.has_saved_state) {
         ohci_restore_state(s_usb_mouse_active_dev.regs,
                            &s_usb_mouse_active_dev.saved_state);
     }
     s_usb_mouse_log = old_log;
-    s_usb_mouse_active = 0;
     s_usb_mouse_active_log = 1;
     s_usb_mouse_last_buttons = 0;
-    usb_rebuild_periodic_schedule();
 }
 
 int usb_mouse_open_port(unsigned int one_based_port) {
@@ -2580,7 +2567,7 @@ int usb_mouse_open_port(unsigned int one_based_port) {
     mouse_enable_external_source();
     usb_mouse_setup_interrupt(&s_usb_mouse_active_dev);
     usb_mouse_queue_intr_td(&s_usb_mouse_active_dev);
-    usb_rebuild_periodic_schedule();
+    usb_rebuild_periodic_schedule(s_usb_mouse_active_dev.regs);
     return 1;
 }
 
@@ -2658,7 +2645,7 @@ static int usb_mouse_poll_once_echo(int echo) {
     if (s_usb_service_active) {
         s_usb_mouse_active = 0;
         s_usb_mouse_last_buttons = 0;
-        usb_rebuild_periodic_schedule();
+        usb_rebuild_periodic_schedule(s_usb_mouse_active_dev.regs);
         return -1;
     }
     usb_mouse_close();
@@ -2877,7 +2864,7 @@ static int usb_hid_service_open(int log_terminal) {
             usb_hid_service_enable_periodic(regs);
             s_usb_service_active = 1;
             s_usb_hid_no_device_logged = 0;
-            usb_rebuild_periodic_schedule();
+            usb_rebuild_periodic_schedule(regs);
             if (s_usb_keyboard_active && s_usb_mouse_active) {
                 break;
             }
@@ -2889,7 +2876,6 @@ static int usb_hid_service_open(int log_terminal) {
         if (activated_any) {
             s_usb_service_retry_ms = USB_HID_RETRY_MS;
         }
-        usb_rebuild_periodic_schedule();
         return 1;
     }
     if (log_terminal && !s_usb_hid_no_device_logged) {
