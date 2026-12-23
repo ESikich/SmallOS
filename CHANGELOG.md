@@ -476,6 +476,9 @@ wrappers in `src/user/posix`.
 
 ### Fixed
 
+* **Oversized TCP segments** (`src/drivers/tcp.c`)
+  * Full TCP segments fit a 1500-byte MTU. They were 4 bytes too long because the frame limit counted the CRC that the NIC appends, so ESXi dropped them and large responses stalled.
+
 * **e1000 transmit hang** (`src/drivers/e1000.c`)
   * The transmit ring always keeps one descriptor free. Filling it completely made the tail equal the head, which the NIC reads as an empty ring, so transmission stopped for good under heavy load on ESXi.
 

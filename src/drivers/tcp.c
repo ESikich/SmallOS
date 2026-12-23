@@ -37,7 +37,8 @@
 #define TCP_RETRY_TICKS     (1u * SMALLOS_TIMER_HZ)
 #define TCP_FIN_WAIT_TICKS  (60u * SMALLOS_TIMER_HZ)
 #define TCP_MAX_RETRIES        3u
-#define TCP_MAX_FRAME       1518u
+/* 1500-byte MTU plus the Ethernet header; the NIC appends the 4-byte CRC. */
+#define TCP_MAX_FRAME       1514u
 #define TCP_MAX_PAYLOAD    (TCP_MAX_FRAME - 14u - 20u - 20u)
 #define TCP_SERVICE_RX_BUDGET 16u
 #define TCP_RX_BUFFER_FRAMES 16u
