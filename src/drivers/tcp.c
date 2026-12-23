@@ -34,9 +34,10 @@
 #define TCP_STATE_ESTABLISHED 3
 #define TCP_STATE_FIN_WAIT    4
 
-#define TCP_RETRY_TICKS     (1u * SMALLOS_TIMER_HZ)
+#define TCP_RETRY_TICKS     (SMALLOS_TIMER_HZ / 5u) /* first retry, then doubled */
+#define TCP_RETRY_MAX_SHIFT    4u
 #define TCP_FIN_WAIT_TICKS  (60u * SMALLOS_TIMER_HZ)
-#define TCP_MAX_RETRIES        3u
+#define TCP_MAX_RETRIES        6u
 /* 1500-byte MTU plus the Ethernet header; the NIC appends the 4-byte CRC. */
 #define TCP_MAX_FRAME       1514u
 #define TCP_MAX_PAYLOAD    (TCP_MAX_FRAME - 14u - 20u - 20u)
@@ -86,6 +87,8 @@ typedef struct {
     u32 tx_next_send;
     u32 tx_retransmit_at;
     unsigned int tx_retries;
+    u32 tx_recover_end;
+    int tx_recovering;
     u16 remote_window;
     int close_requested;
     int peer_closed;
@@ -537,11 +540,25 @@ static unsigned int tcp_conn_tx_contiguous(tcp_conn_t* conn,
     return avail;
 }
 
+/*
+ * When to send a segment again if it is not acknowledged. One the NIC had no
+ * room for never left, so try it again on the next tick.
+ */
+static u32 tcp_retry_at(int sent, unsigned int retries) {
+    if (!sent) {
+        return timer_get_ticks() + 1u;
+    }
+    if (retries > TCP_RETRY_MAX_SHIFT) {
+        retries = TCP_RETRY_MAX_SHIFT;
+    }
+    return timer_get_ticks() + (TCP_RETRY_TICKS << retries);
+}
+
 static void tcp_conn_tx_arm_retransmit(tcp_conn_t* conn) {
     if (!conn || conn->tx_len == 0u) {
         return;
     }
-    conn->tx_retransmit_at = timer_get_ticks() + TCP_RETRY_TICKS;
+    conn->tx_retransmit_at = tcp_retry_at(1, conn->tx_retries);
 }
 
 static tcp_conn_t* tcp_find_conn(u32 local_ip,
@@ -723,6 +740,7 @@ static void tcp_conn_tx_flush(tcp_conn_t* conn) {
 
 static void tcp_conn_tx_retransmit(tcp_conn_t* conn) {
     u32 sent_len;
+    int sent;
     unsigned int chunk;
     const u8* payload = 0;
 
@@ -771,19 +789,21 @@ static void tcp_conn_tx_retransmit(tcp_conn_t* conn) {
         return;
     }
 
-    (void)tcp_send_segment(conn->local_ip,
-                           conn->remote_ip,
-                           conn->remote_mac,
-                           conn->local_port,
-                           conn->remote_port,
-                           conn->tx_seq_base,
-                           conn->remote_seq_next,
-                           (u8)(TCP_ACK | TCP_PSH),
-                           tcp_conn_rx_window(conn),
-                           payload,
-                           chunk);
-    conn->tx_retries++;
-    tcp_conn_tx_arm_retransmit(conn);
+    sent = tcp_send_segment(conn->local_ip,
+                            conn->remote_ip,
+                            conn->remote_mac,
+                            conn->local_port,
+                            conn->remote_port,
+                            conn->tx_seq_base,
+                            conn->remote_seq_next,
+                            (u8)(TCP_ACK | TCP_PSH),
+                            tcp_conn_rx_window(conn),
+                            payload,
+                            chunk);
+    if (sent) {
+        conn->tx_retries++;
+    }
+    conn->tx_retransmit_at = tcp_retry_at(sent, conn->tx_retries);
 }
 
 static u32 tcp_ipv4_header_len(const u8* frame, u32 len) {
@@ -999,6 +1019,8 @@ static void tcp_reset_slot_connections(tcp_slot_t* slot, int accepted_too) {
 }
 
 static void tcp_begin_close(tcp_conn_t* conn) {
+    int sent;
+
     if (!conn || conn->state != TCP_STATE_ESTABLISHED) {
         return;
     }
@@ -1010,23 +1032,23 @@ static void tcp_begin_close(tcp_conn_t* conn) {
         return;
     }
 
-    tcp_send_segment(conn->local_ip,
-                     conn->remote_ip,
-                     conn->remote_mac,
-                     conn->local_port,
-                     conn->remote_port,
-                     conn->local_seq_next,
-                     conn->remote_seq_next,
-                     (u8)(TCP_FIN | TCP_ACK),
-                     tcp_conn_rx_window(conn),
-                     0,
-                     0);
+    sent = tcp_send_segment(conn->local_ip,
+                            conn->remote_ip,
+                            conn->remote_mac,
+                            conn->local_port,
+                            conn->remote_port,
+                            conn->local_seq_next,
+                            conn->remote_seq_next,
+                            (u8)(TCP_FIN | TCP_ACK),
+                            tcp_conn_rx_window(conn),
+                            0,
+                            0);
     conn->local_seq_next += 1u;
     conn->close_requested = 0;
     conn->local_fin_acked = 0;
     conn->state = TCP_STATE_FIN_WAIT;
     conn->last_activity = timer_get_ticks();
-    conn->retransmit_at = conn->last_activity + TCP_RETRY_TICKS;
+    conn->retransmit_at = tcp_retry_at(sent, 0u);
     conn->retries = 0;
     socket_wake_tcp_connection(conn->local_port,
                                conn->conn_id,
@@ -1062,6 +1084,13 @@ static void tcp_conn_tx_ack(tcp_conn_t* conn, u32 ack) {
     if (conn->tx_len > 0u) {
         conn->tx_retries = 0u;
         tcp_conn_tx_arm_retransmit(conn);
+        /* After a timeout, fill the next gap now instead of timing out again. */
+        if (conn->tx_recovering &&
+            (int)(conn->tx_recover_end - conn->tx_seq_base) > 0) {
+            tcp_conn_tx_retransmit(conn);
+        } else {
+            conn->tx_recovering = 0;
+        }
         tcp_conn_tx_flush(conn);
         return;
     }
@@ -1229,7 +1258,7 @@ int tcp_socket_connect(unsigned int local_port,
     conn->state = TCP_STATE_SYN_SENT;
     conn->accepted = 1;
     conn->last_activity = timer_get_ticks();
-    conn->retransmit_at = conn->last_activity + TCP_RETRY_TICKS;
+    conn->retransmit_at = tcp_retry_at(1, 0u);
     conn->retries = 0u;
 
     s_active_port = chosen_port;
@@ -1500,6 +1529,7 @@ static int tcp_send_segment(u32 src_ip,
 static void tcp_accept_syn(const u8* frame,
                            u32 ip_header_len,
                            u32 total_len) {
+    int sent;
     tcp_slot_t* slot;
     tcp_conn_t* conn;
     unsigned int conn_id;
@@ -1568,7 +1598,6 @@ static void tcp_accept_syn(const u8* frame,
     conn->remote_window = tcp_read_u16_be(frame, tcp_off + 14u);
     conn->state = TCP_STATE_SYN_RCVD;
     conn->last_activity = timer_get_ticks();
-    conn->retransmit_at = conn->last_activity + TCP_RETRY_TICKS;
     conn->retries = 0;
     conn->accepted = 0;
     conn->rx_frame = 0u;
@@ -1588,17 +1617,18 @@ static void tcp_accept_syn(const u8* frame,
     conn->local_write_closed = 0;
     conn->local_fin_acked = 0;
 
-    tcp_send_segment(conn->local_ip,
-                     conn->remote_ip,
-                     conn->remote_mac,
-                     conn->local_port,
-                     conn->remote_port,
-                     conn->local_seq_next,
-                     conn->remote_seq_next,
-                     (u8)(TCP_SYN | TCP_ACK),
-                     tcp_conn_rx_window(conn),
-                     0,
-                     0);
+    sent = tcp_send_segment(conn->local_ip,
+                            conn->remote_ip,
+                            conn->remote_mac,
+                            conn->local_port,
+                            conn->remote_port,
+                            conn->local_seq_next,
+                            conn->remote_seq_next,
+                            (u8)(TCP_SYN | TCP_ACK),
+                            tcp_conn_rx_window(conn),
+                            0,
+                            0);
+    conn->retransmit_at = tcp_retry_at(sent, 0u);
 }
 
 static void tcp_process_rx_payload(tcp_conn_t* conn,
@@ -1834,6 +1864,7 @@ static void tcp_echo_payload(const u8* frame,
 
 static void tcp_maybe_retransmit(void) {
     u32 now = timer_get_ticks();
+    int sent;
 
     if (!s_conns) {
         return;
@@ -1857,19 +1888,21 @@ static void tcp_maybe_retransmit(void) {
                 continue;
             }
 
-            conn->retries++;
-            conn->retransmit_at = now + TCP_RETRY_TICKS;
-            tcp_send_segment(conn->local_ip,
-                             conn->remote_ip,
-                             conn->remote_mac,
-                             conn->local_port,
-                             conn->remote_port,
-                             conn->local_seq_next,
-                             0u,
-                             TCP_SYN,
-                             tcp_conn_rx_window(conn),
-                             0,
-                             0);
+            sent = tcp_send_segment(conn->local_ip,
+                                    conn->remote_ip,
+                                    conn->remote_mac,
+                                    conn->local_port,
+                                    conn->remote_port,
+                                    conn->local_seq_next,
+                                    0u,
+                                    TCP_SYN,
+                                    tcp_conn_rx_window(conn),
+                                    0,
+                                    0);
+            if (sent) {
+                conn->retries++;
+            }
+            conn->retransmit_at = tcp_retry_at(sent, conn->retries);
             continue;
         }
 
@@ -1882,19 +1915,21 @@ static void tcp_maybe_retransmit(void) {
                 continue;
             }
 
-            conn->retries++;
-            conn->retransmit_at = now + TCP_RETRY_TICKS;
-            tcp_send_segment(conn->local_ip,
-                             conn->remote_ip,
-                             conn->remote_mac,
-                             conn->local_port,
-                             conn->remote_port,
-                             conn->local_seq_next,
-                             conn->remote_seq_next,
-                             (u8)(TCP_SYN | TCP_ACK),
-                             tcp_conn_rx_window(conn),
-                             0,
-                             0);
+            sent = tcp_send_segment(conn->local_ip,
+                                    conn->remote_ip,
+                                    conn->remote_mac,
+                                    conn->local_port,
+                                    conn->remote_port,
+                                    conn->local_seq_next,
+                                    conn->remote_seq_next,
+                                    (u8)(TCP_SYN | TCP_ACK),
+                                    tcp_conn_rx_window(conn),
+                                    0,
+                                    0);
+            if (sent) {
+                conn->retries++;
+            }
+            conn->retransmit_at = tcp_retry_at(sent, conn->retries);
             continue;
         }
 
@@ -1903,6 +1938,8 @@ static void tcp_maybe_retransmit(void) {
             if (conn->tx_len > 0u &&
                 conn->tx_retransmit_at != 0u &&
                 now >= conn->tx_retransmit_at) {
+                conn->tx_recover_end = conn->tx_next_send;
+                conn->tx_recovering = 1;
                 tcp_conn_tx_retransmit(conn);
             }
         } else if (conn->state == TCP_STATE_FIN_WAIT) {
@@ -1918,19 +1955,21 @@ static void tcp_maybe_retransmit(void) {
                     continue;
                 }
 
-                conn->retries++;
-                conn->retransmit_at = now + TCP_RETRY_TICKS;
-                tcp_send_segment(conn->local_ip,
-                                 conn->remote_ip,
-                                 conn->remote_mac,
-                                 conn->local_port,
-                                 conn->remote_port,
-                                 conn->local_seq_next - 1u,
-                                 conn->remote_seq_next,
-                                 (u8)(TCP_FIN | TCP_ACK),
-                                 tcp_conn_rx_window(conn),
-                                 0,
-                                 0);
+                sent = tcp_send_segment(conn->local_ip,
+                                        conn->remote_ip,
+                                        conn->remote_mac,
+                                        conn->local_port,
+                                        conn->remote_port,
+                                        conn->local_seq_next - 1u,
+                                        conn->remote_seq_next,
+                                        (u8)(TCP_FIN | TCP_ACK),
+                                        tcp_conn_rx_window(conn),
+                                        0,
+                                        0);
+                if (sent) {
+                    conn->retries++;
+                }
+                conn->retransmit_at = tcp_retry_at(sent, conn->retries);
             }
             if (now - conn->last_activity > TCP_FIN_WAIT_TICKS) {
                 tcp_reset_connection(conn);
