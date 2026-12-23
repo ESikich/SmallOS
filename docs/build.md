@@ -33,8 +33,7 @@ i686-elf-ld      → linking
 i686-elf-objcopy → strip ELF metadata → flat binary
 gcc              → host tool compilation (mkext2, mkimage)
 gcc -m32         → Fractint help compiler, whose file format uses 32-bit long
-svn              → official Fractint source export
-curl             → BusyBox source and optional Wolfenstein 3-D shareware data
+curl             → Fractint and BusyBox source and optional Wolfenstein 3-D shareware data
 patch            → SmallOS patch application for hosted third-party ports
 bzip2, unzip     → BusyBox tarball and Wolfenstein 3-D data extraction
 ```
@@ -53,8 +52,8 @@ For an existing clone, run:
 make deps
 ```
 
-That target runs `git submodule update --init --recursive` and exports the
-official Fractint source from `https://svn.fractint.net/tags/fractint-20-04p17`
+That target runs `git submodule update --init --recursive` and downloads the
+official Fractint source from `https://fractint.net/ftp/current/linux/xfractint-20.04p16.tar.gz`
 into `third_party/fractint`. The normal build checks for the key third-party
 source files and prints the dependency command if they are missing.
 
@@ -862,7 +861,7 @@ including `<strings.h>`, `<malloc.h>`, `<endian.h>`, `<sys/dir.h>`, and
 Third-party source should stay unchanged. Port-specific glue belongs
 under `src/user/ports/`; for example, the Fractint framebuffer and keyboard
 adapter lives in `src/user/ports/fractint/` while upstream Xfractint remains
-an official SVN export under `third_party/fractint`. The Wolfenstein 3-D
+an official source release under `third_party/fractint`. The Wolfenstein 3-D
 source is staged as `third_party/wolf3d`; its SmallOS command is a thin
 launcher linked against generated upstream Wolf3D objects and SmallOS
 compatibility shims. Reusable pressure from that port now lives in shared
@@ -1025,7 +1024,7 @@ Shipped ext2 programs:
 - `usr/bin/hello` - print argc/argv and tick count
 - `usr/bin/plasma` - animated framebuffer graphics demo using `src/user/gfx.c`
 - `usr/bin/mandel` - interactive Mandelbrot demo with arrow-key pan, +/- zoom, reset/quit keys, and mouse cursor movement
-- `usr/bin/fractint` - upstream Xfractint 20.04p17 port using the SmallOS indexed-color framebuffer adapter, Fractint's normal renderers, and `/usr/share/xfractint/fractint.hlp`
+- `usr/bin/fractint` - upstream Xfractint 20.04p16 port using the SmallOS indexed-color framebuffer adapter, Fractint's normal renderers, and `/usr/share/xfractint/fractint.hlp`
 - `bin/soundprobe` - PC speaker, PCM, and AdLib OPL2 diagnostic command; staged dynamically in the current image
 - `usr/libexec/tests/ticks` - print the current tick count
 - `usr/libexec/tests/args` - print argc and argv

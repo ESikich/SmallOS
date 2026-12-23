@@ -76,10 +76,12 @@ TINYCC_SUPPORT_OBJ_DIR=$(OBJ_DIR)/tinycc-support
 CSERVER_DIR=$(CURDIR)/third_party/cserver
 CSERVER_OBJ_DIR=$(OBJ_DIR)/cserver
 CSERVER_BIN=$(BIN_DIR)/cserve.elf
-FRACTINT_SVN_URL=https://svn.fractint.net/tags/fractint-20-04p17
-FRACTINT_SVN_REV=1804
+FRACTINT_VERSION=20.04p16
+FRACTINT_URL=https://fractint.net/ftp/current/linux/xfractint-$(FRACTINT_VERSION).tar.gz
+FRACTINT_SHA256=4e5401cfec0e6ffa1dab38e3c177e1445772096cbe554200c512edeea23c47ad
+FRACTINT_TARBALL=$(STATE_DIR)/downloads/xfractint-$(FRACTINT_VERSION).tar.gz
 FRACTINT_DIR=$(CURDIR)/third_party/fractint
-FRACTINT_SVN_STAMP=$(FRACTINT_DIR)/.smallos-svn-r$(FRACTINT_SVN_REV)
+FRACTINT_STAMP=$(FRACTINT_DIR)/.smallos-$(FRACTINT_VERSION)
 FRACTINT_HELP_CC ?= $(HOST_CC) -m32
 FRACTINT_PORT_DIR=$(USER_DIR)/ports/fractint
 FRACTINT_OBJ_DIR=$(OBJ_DIR)/fractint
@@ -109,7 +111,7 @@ WOLF3D_SOURCE_PROBE_OBJ=$(OBJ_DIR)/user/ports/wolf3d/wolf3d_source_probe.o
 WOLF3D_SOURCE_PROBE_BIN=$(BIN_DIR)/wolf3d-srcprobe.elf
 THIRD_PARTY_TINYCC_SENTINEL=$(CURDIR)/third_party/tinycc/tcc.c
 THIRD_PARTY_CSERVER_SENTINEL=$(CSERVER_DIR)/src/main.c
-THIRD_PARTY_FRACTINT_SENTINEL=$(FRACTINT_SVN_STAMP)
+THIRD_PARTY_FRACTINT_SENTINEL=$(FRACTINT_STAMP)
 THIRD_PARTY_FTP_CLIENT_SENTINEL=$(CURDIR)/third_party/ftp_client/include/ftp_client.h
 THIRD_PARTY_FTP_SERVER_SENTINEL=$(CURDIR)/third_party/ftp_server/include/ftp_server.h
 THIRD_PARTY_WOLF3D_SENTINEL=$(CURDIR)/third_party/wolf3d/WOLFSRC/WL_MAIN.C
@@ -584,20 +586,23 @@ deps:
 	git submodule update --init --recursive
 	$(MAKE) fractint-source
 
-fractint-source: $(FRACTINT_SVN_STAMP)
+fractint-source: $(FRACTINT_STAMP)
 
 wolf3d-shareware-data:
 	mkdir -p $(dir $(WOLF3D_SHAREWARE_ZIP)) $(WOLF3D_DATA_DIR)
 	curl -L --fail -o $(WOLF3D_SHAREWARE_ZIP) $(WOLF3D_SHAREWARE_URL)
 	$(PYTHON3) -c 'import os,sys,zipfile; z,d=sys.argv[1:3]; os.makedirs(d,exist_ok=True); zf=zipfile.ZipFile(z); [open(os.path.join(d,os.path.basename(n)),"wb").write(zf.read(n)) for n in zf.namelist() if n.upper().endswith(".WL1")]' $(WOLF3D_SHAREWARE_ZIP) $(WOLF3D_DATA_DIR)
 
-$(FRACTINT_SVN_STAMP):
+$(FRACTINT_STAMP):
+	mkdir -p $(dir $(FRACTINT_TARBALL))
+	[ -f $(FRACTINT_TARBALL) ] || curl -L --fail -o $(FRACTINT_TARBALL) $(FRACTINT_URL)
+	echo "$(FRACTINT_SHA256)  $(FRACTINT_TARBALL)" | sha256sum -c - || { rm -f $(FRACTINT_TARBALL); exit 1; }
 	rm -rf $(FRACTINT_DIR)
-	mkdir -p $(dir $(FRACTINT_DIR))
-	svn export -q -r $(FRACTINT_SVN_REV) $(FRACTINT_SVN_URL) $(FRACTINT_DIR)
+	mkdir -p $(FRACTINT_DIR)
+	tar -xzf $(FRACTINT_TARBALL) --strip-components=1 -C $(FRACTINT_DIR)
 	touch $@
 
-check-third-party: $(FRACTINT_SVN_STAMP)
+check-third-party: $(FRACTINT_STAMP)
 	@if [ ! -f "$(THIRD_PARTY_TINYCC_SENTINEL)" ] || \
 	    [ ! -f "$(THIRD_PARTY_CSERVER_SENTINEL)" ] || \
 	    [ ! -f "$(THIRD_PARTY_FTP_CLIENT_SENTINEL)" ] || \
@@ -997,20 +1002,20 @@ $(CSERVER_OBJ_DIR)/%.o: $(CSERVER_DIR)/src/%.c check-third-party | dirs
 $(CSERVER_BIN): $(CSERVER_OBJS) $(USER_CRT0_OBJ) $(USER_LIB_ARCHIVES) | dirs
 	$(LD) $(USER_LDFLAGS) $(filter %.o,$^) $(USER_LINK_LIBS) $(LIBGCC_FILE) -o $@
 
-$(FRACTINT_DIR)/headers/helpdefs.h $(FRACTINT_DIR)/fractint.hlp: $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/dos_help/help.src $(FRACTINT_DIR)/dos_help/hc.c
+$(FRACTINT_DIR)/headers/helpdefs.h $(FRACTINT_DIR)/fractint.hlp: $(FRACTINT_STAMP) $(FRACTINT_DIR)/dos_help/help.src $(FRACTINT_DIR)/dos_help/hc.c
 	$(MAKE) -C $(FRACTINT_DIR) fractint.hlp CC="$(FRACTINT_HELP_CC)" WITHXFT= XFTHFD= OPT="-O2" HELP=help.src
 	mv -f $(FRACTINT_DIR)/dos_help/helpdefs.h $(FRACTINT_DIR)/headers/helpdefs.h
 
-$(FRACTINT_OBJ_DIR)/common/fractint.o: $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/common/fractint.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
+$(FRACTINT_OBJ_DIR)/common/fractint.o: $(FRACTINT_STAMP) $(FRACTINT_DIR)/common/fractint.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
 	$(CC) $(FRACTINT_CPPFLAGS) $(CFLAGS) $(USER_CFLAGS) $(FRACTINT_DEFS) $(FRACTINT_COMPAT_CFLAGS) -Dmain=fractint_upstream_main -ffunction-sections -fdata-sections $(DEPFLAGS) -MF $(@:.o=.d) -c $(FRACTINT_DIR)/common/fractint.c -o $@
 
-$(FRACTINT_OBJ_DIR)/common/%.o: $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/common/%.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
+$(FRACTINT_OBJ_DIR)/common/%.o: $(FRACTINT_STAMP) $(FRACTINT_DIR)/common/%.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
 	$(CC) $(FRACTINT_CPPFLAGS) $(CFLAGS) $(USER_CFLAGS) $(FRACTINT_DEFS) $(FRACTINT_COMPAT_CFLAGS) -ffunction-sections -fdata-sections $(DEPFLAGS) -MF $(@:.o=.d) -c $(FRACTINT_DIR)/common/$*.c -o $@
 
-$(FRACTINT_OBJ_DIR)/unix/%.o: $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/unix/%.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
+$(FRACTINT_OBJ_DIR)/unix/%.o: $(FRACTINT_STAMP) $(FRACTINT_DIR)/unix/%.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
 	$(CC) $(FRACTINT_CPPFLAGS) $(CFLAGS) $(USER_CFLAGS) $(FRACTINT_DEFS) $(FRACTINT_COMPAT_CFLAGS) -ffunction-sections -fdata-sections $(DEPFLAGS) -MF $(@:.o=.d) -c $(FRACTINT_DIR)/unix/$*.c -o $@
 
-$(FRACTINT_OBJ_DIR)/port/%.o: $(FRACTINT_SVN_STAMP) $(FRACTINT_PORT_DIR)/%.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
+$(FRACTINT_OBJ_DIR)/port/%.o: $(FRACTINT_STAMP) $(FRACTINT_PORT_DIR)/%.c $(FRACTINT_DIR)/headers/helpdefs.h Makefile | dirs
 	$(CC) $(FRACTINT_PORT_CPPFLAGS) $(CFLAGS) $(USER_CFLAGS) $(FRACTINT_DEFS) $(FRACTINT_COMPAT_CFLAGS) -ffunction-sections -fdata-sections $(DEPFLAGS) -MF $(@:.o=.d) -c $(FRACTINT_PORT_DIR)/$*.c -o $@
 
 $(BIN_DIR)/crtprobe.elf: $(OBJ_DIR)/user/crtprobe.o $(USER_CRT0_OBJ) $(USER_LIB_ARCHIVES) | dirs
@@ -1122,13 +1127,13 @@ $(TINYSSH_AUTHORIZED_KEYS): | dirs
 
 # ext2 seed image (generated from the current tree)
 #
-$(BIN_DIR)/ext2.seed.img: $(USER_ELFS) $(CSERVER_BIN) $(WOLF3D_SOURCE_PROBE_BIN) $(TOOLS_DIR)/mkext2 $(EXT2_EXTRA_FILES) $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/fractint.hlp Makefile | dirs
+$(BIN_DIR)/ext2.seed.img: $(USER_ELFS) $(CSERVER_BIN) $(WOLF3D_SOURCE_PROBE_BIN) $(TOOLS_DIR)/mkext2 $(EXT2_EXTRA_FILES) $(FRACTINT_STAMP) $(FRACTINT_DIR)/fractint.hlp Makefile | dirs
 	$(TOOLS_DIR)/mkext2 $@ $(EXT2_APP_ENTRIES) $(EXT2_ALL_EXTRA_ENTRIES) $(EXT2_EXTRA_DIRS)
 
-$(DYN_NO_LOADER_EXT2): $(USER_ELFS) $(DYNFAILPROBE_BIN) $(CSERVER_BIN) $(WOLF3D_SOURCE_PROBE_BIN) $(TOOLS_DIR)/mkext2 $(DYN_NO_LOADER_EXTRA_FILES) $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/fractint.hlp Makefile | dirs
+$(DYN_NO_LOADER_EXT2): $(USER_ELFS) $(DYNFAILPROBE_BIN) $(CSERVER_BIN) $(WOLF3D_SOURCE_PROBE_BIN) $(TOOLS_DIR)/mkext2 $(DYN_NO_LOADER_EXTRA_FILES) $(FRACTINT_STAMP) $(FRACTINT_DIR)/fractint.hlp Makefile | dirs
 	$(TOOLS_DIR)/mkext2 $@ $(DYN_NEG_APP_ENTRIES) $(DYN_NO_LOADER_ALL_EXTRA_ENTRIES) $(EXT2_EXTRA_DIRS)
 
-$(DYN_NO_LIBC_EXT2): $(USER_ELFS) $(DYNFAILPROBE_BIN) $(CSERVER_BIN) $(WOLF3D_SOURCE_PROBE_BIN) $(TOOLS_DIR)/mkext2 $(DYN_NO_LIBC_EXTRA_FILES) $(FRACTINT_SVN_STAMP) $(FRACTINT_DIR)/fractint.hlp Makefile | dirs
+$(DYN_NO_LIBC_EXT2): $(USER_ELFS) $(DYNFAILPROBE_BIN) $(CSERVER_BIN) $(WOLF3D_SOURCE_PROBE_BIN) $(TOOLS_DIR)/mkext2 $(DYN_NO_LIBC_EXTRA_FILES) $(FRACTINT_STAMP) $(FRACTINT_DIR)/fractint.hlp Makefile | dirs
 	$(TOOLS_DIR)/mkext2 $@ $(DYN_NEG_APP_ENTRIES) $(DYN_NO_LIBC_ALL_EXTRA_ENTRIES) $(EXT2_EXTRA_DIRS)
 
 $(STATE_EXT2_STAMP): $(BIN_DIR)/ext2.seed.img | dirs

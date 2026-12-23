@@ -31,7 +31,6 @@ gcc
 gcc-multilib
 python3
 qemu-system-i386
-svn
 curl
 patch
 bzip2
@@ -51,8 +50,8 @@ If you already cloned it without submodules, run:
 make deps
 ```
 
-That also exports the official Fractint source from
-`https://svn.fractint.net/tags/fractint-20-04p17`.
+That also downloads the official Fractint source from
+`https://fractint.net/ftp/current/linux/xfractint-20.04p16.tar.gz`.
 
 ## Build SmallOS
 
@@ -369,7 +368,7 @@ mousetest
 gui
 ```
 
-`fractint` is the upstream Xfractint 20.04p17 codebase running through a
+`fractint` is the upstream Xfractint 20.04p16 codebase running through a
 SmallOS framebuffer adapter. With no arguments it starts a Mandelbrot image in
 the built-in `video=F2` mode, using `inside=0` so the Mandelbrot interior is
 black:
@@ -391,7 +390,7 @@ support is part of the SmallOS user runtime: `src/user/libc/` builds `libc.a`,
 `src/user/libm/` builds `libm.a`, and `src/user/posix/` builds syscall-backed
 POSIX wrappers in `libposix.a`; those headers and libraries are also installed
 in the guest under `/usr/include` and `/usr/lib`. Fractint's common sources use
-that public header/runtime surface, and the official SVN export in
+that public header/runtime surface, and the official source release in
 `third_party/fractint` stays unmodified for SmallOS compatibility. The generated
 help database is installed at `/usr/share/xfractint/fractint.hlp`.
 Fractint still owns the 256-entry palette; the adapter converts Fractint's VGA

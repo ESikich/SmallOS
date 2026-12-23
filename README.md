@@ -98,7 +98,6 @@ gcc
 gcc-multilib
 python3
 qemu-system-i386
-svn
 curl
 patch
 bzip2
@@ -106,7 +105,7 @@ unzip
 ```
 
 Most third-party package sources are git submodules, including Wolfenstein 3-D;
-Fractint is exported by `make deps` from the official SVN tag:
+Fractint is downloaded by `make deps` from the official source release:
 
 ```bash
 git clone --recurse-submodules <repo-url>
@@ -119,8 +118,8 @@ If the repository was cloned without submodules, run:
 make deps
 ```
 
-That initializes git submodules and exports Fractint from
-`https://svn.fractint.net/tags/fractint-20-04p17`.
+That initializes git submodules and downloads Fractint from
+`https://fractint.net/ftp/current/linux/xfractint-20.04p16.tar.gz`.
 
 ## Build And Run
 

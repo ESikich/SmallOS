@@ -480,6 +480,9 @@ wrappers in `src/user/posix`.
   * The e1000 transmit ring has 64 descriptors instead of 8. When it was full, refused SYN-ACK and FIN segments waited a full second to be sent again.
   * Segments the NIC refuses are retried on the next timer tick. Lost segments are resent after 200 ms with exponential backoff, and further gaps are filled as soon as the previous one is acknowledged.
 
+* **Fractint source download** (`Makefile`, `docs/`)
+  * `make deps` downloads the official Xfractint 20.04p16 release from fractint.net and verifies its SHA-256. The SVN repository it used no longer exists. `svn` is no longer needed to build.
+
 * **TCP connection close** (`src/drivers/tcp.c`)
   * Connection ids are unique per use of a slot. Closing a socket whose slot had already been reused hung up on the new client, which got an empty reply.
   * A closed connection is kept until its FIN is acknowledged, so a lost FIN is resent instead of leaving the client waiting.
