@@ -476,6 +476,9 @@ wrappers in `src/user/posix`.
 
 ### Fixed
 
+* **e1000 transmit hang** (`src/drivers/e1000.c`)
+  * The transmit ring always keeps one descriptor free. Filling it completely made the tail equal the head, which the NIC reads as an empty ring, so transmission stopped for good under heavy load on ESXi.
+
 * **Network RX ownership** (`src/drivers/net.c`, `src/drivers/arp.c`, `src/drivers/ipv4.c`, `src/drivers/tcp.c`)
   * Added a central receive dispatcher so ARP, ICMP, and TCP no longer race each other by draining the e1000 RX ring from multiple tasks.
   * ARP and ping waiters now observe replies recorded by the dispatcher, even when the background TCP task polls the NIC first.

@@ -377,7 +377,12 @@ int e1000_send(const void* data, u32 len) {
     }
 
     next = s_tx_tail;
-    if ((s_tx_desc[next].status & E1000_TXD_STAT_DD) == 0) {
+    /*
+     * Always leave one descriptor unused. If the ring were completely full,
+     * the tail would equal the head, which the NIC reads as "empty", and it
+     * would never transmit again.
+     */
+    if ((s_tx_desc[(next + 1u) % E1000_TX_DESC_COUNT].status & E1000_TXD_STAT_DD) == 0) {
         s_tx_errors++;
         return 0;
     }
