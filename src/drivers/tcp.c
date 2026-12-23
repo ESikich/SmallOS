@@ -113,6 +113,7 @@ static u32 s_tables_frames;
 static u16 s_next_ephemeral = TCP_EPHEMERAL_FIRST;
 static u16 s_active_port = TCP_LISTEN_PORT;
 static unsigned int s_active_conn = TCP_SOCKET_CONN_NONE;
+static unsigned int s_conn_generation = 0u;
 static u16 s_ip_id = 1u;
 static u8 s_tx_frame[TCP_MAX_FRAME];
 static u8 s_checksum_scratch[12u + TCP_MAX_FRAME];
@@ -161,10 +162,13 @@ static tcp_slot_t* tcp_active_slot(void) {
 }
 
 static tcp_conn_t* tcp_conn_by_id(unsigned int conn_id) {
-    if (!s_conns || conn_id >= TCP_MAX_CONNECTIONS) {
+    tcp_conn_t* conn;
+
+    if (!s_conns || conn_id == TCP_SOCKET_CONN_NONE) {
         return 0;
     }
-    return &s_conns[conn_id];
+    conn = &s_conns[conn_id % TCP_MAX_CONNECTIONS];
+    return conn->conn_id == conn_id ? conn : 0;
 }
 
 static tcp_conn_t* tcp_active_conn(void) {
@@ -554,7 +558,7 @@ static tcp_conn_t* tcp_find_conn(u32 local_ip,
             conn->local_port == local_port &&
             conn->remote_ip == remote_ip &&
             conn->remote_port == remote_port) {
-            if (out_id) *out_id = i;
+            if (out_id) *out_id = conn->conn_id;
             return conn;
         }
     }
@@ -568,7 +572,18 @@ static tcp_conn_t* tcp_alloc_conn(unsigned int* out_id) {
     for (unsigned int i = 0; i < TCP_MAX_CONNECTIONS; i++) {
         tcp_conn_t* conn = &s_conns[i];
         if (conn->state == TCP_STATE_CLOSED) {
-            if (out_id) *out_id = i;
+            /*
+             * The id names this use of the slot, not just the slot, so a
+             * socket still holding an old id cannot act on a new peer's
+             * connection. Generation 0 is skipped: closed slots have id 0.
+             */
+            s_conn_generation++;
+            if (s_conn_generation >= 0xFFFFFFFFu / TCP_MAX_CONNECTIONS) {
+                s_conn_generation = 1u;
+            }
+            if (out_id) {
+                *out_id = s_conn_generation * TCP_MAX_CONNECTIONS + i;
+            }
             return conn;
         }
     }
@@ -1124,6 +1139,10 @@ void tcp_socket_close_connection(unsigned int port, unsigned int conn_id) {
         }
         return;
     }
+    if (conn->state == TCP_STATE_FIN_WAIT) {
+        /* Keep it until the FIN is acknowledged, so a lost FIN is resent. */
+        return;
+    }
     tcp_reset_connection(conn);
 }
 
@@ -1266,8 +1285,8 @@ unsigned int tcp_socket_mark_accepted(void) {
             conn->local_port == slot->local_port &&
             !conn->accepted) {
             conn->accepted = 1;
-            s_active_conn = i;
-            return i;
+            s_active_conn = conn->conn_id;
+            return conn->conn_id;
         }
     }
 
@@ -1822,12 +1841,12 @@ static void tcp_maybe_retransmit(void) {
 
     for (unsigned int c = 0; c < TCP_MAX_CONNECTIONS; c++) {
         tcp_conn_t* conn = &s_conns[c];
-        s_active_conn = c;
+        s_active_conn = conn->conn_id;
 
         if (conn->state == TCP_STATE_CLOSED) {
             continue;
         }
-        tcp_socket_use_connection(conn->local_port, c);
+        tcp_socket_use_connection(conn->local_port, conn->conn_id);
 
         if (conn->state == TCP_STATE_SYN_SENT) {
             if (now < conn->retransmit_at) {
@@ -2006,7 +2025,8 @@ static void tcp_service_main(void) {
             current->sleep_until = timer_get_ticks() + 1u;
             current->state = PROCESS_STATE_SLEEPING;
         }
-        __asm__ __volatile__("sti; hlt");
+        /* Handle packets with interrupts off: syscalls share this state. */
+        __asm__ __volatile__("sti; hlt; cli");
     }
 }
 

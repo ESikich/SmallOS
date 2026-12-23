@@ -476,6 +476,11 @@ wrappers in `src/user/posix`.
 
 ### Fixed
 
+* **TCP connection close** (`src/drivers/tcp.c`)
+  * Connection ids are unique per use of a slot. Closing a socket whose slot had already been reused hung up on the new client, which got an empty reply.
+  * A closed connection is kept until its FIN is acknowledged, so a lost FIN is resent instead of leaving the client waiting.
+  * The TCP service task handles packets with interrupts off, since syscalls share its state.
+
 * **Oversized TCP segments** (`src/drivers/tcp.c`)
   * Full TCP segments fit a 1500-byte MTU. They were 4 bytes too long because the frame limit counted the CRC that the NIC appends, so ESXi dropped them and large responses stalled.
 
