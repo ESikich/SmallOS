@@ -104,7 +104,7 @@ static inline int syscall6(int num,
         "addl $4, %%esp\n"
         : "=a"(ret)
         : "a"(num), "b"(arg1), "c"(arg2), "d"(arg3),
-          "S"(arg4), "D"(arg5), [arg6] "g"(arg6)
+          "S"(arg4), "D"(arg5), [arg6] "m"(arg6)
         : "memory"
     );
     return ret;
