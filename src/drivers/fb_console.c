@@ -6,6 +6,7 @@
 #include "klib.h"
 #include "cpu.h"
 #include "ports.h"
+#include "timer.h"
 
 #define FB_FONT_WIDTH 8u
 #define FB_FONT_HEIGHT 16u
@@ -131,7 +132,7 @@ static void fb_irq_restore(unsigned int flags) {
     __asm__ __volatile__("push %0; popf" :: "r"(flags) : "memory", "cc");
 }
 
-static void fb_wait_vblank(void) {
+static int fb_wait_vblank(void) {
     unsigned int flags;
     unsigned int i;
 
@@ -146,22 +147,31 @@ static void fb_wait_vblank(void) {
      */
     flags = fb_irq_save();
     __asm__ __volatile__("sti" ::: "memory");
+    unsigned start=timer_get_ticks();
+    unsigned limit=timer_get_hz()/25u+1u;
 
     for (i = 0; i < FB_VBLANK_WAIT_LIMIT; i++) {
         if (!(inb(VGA_INPUT_STATUS_1) & VGA_STATUS_VRETRACE)) {
             break;
         }
+        if (!(i&255u) && timer_get_ticks()-start>=limit) goto timeout;
         __asm__ __volatile__("pause" ::: "memory");
     }
+    if (i==FB_VBLANK_WAIT_LIMIT) goto timeout;
     for (i = 0; i < FB_VBLANK_WAIT_LIMIT; i++) {
         if (inb(VGA_INPUT_STATUS_1) & VGA_STATUS_VRETRACE) {
             break;
         }
+        if (!(i&255u) && timer_get_ticks()-start>=limit) goto timeout;
         __asm__ __volatile__("pause" ::: "memory");
     }
 
     __asm__ __volatile__("cli" ::: "memory");
     fb_irq_restore(flags);
+    return i!=FB_VBLANK_WAIT_LIMIT;
+timeout:
+    fb_irq_restore(flags);
+    return 0;
 }
 
 static unsigned short fb_bga_read(unsigned short index) {
@@ -759,7 +769,16 @@ int fb_console_blit_stride(unsigned int x, unsigned int y, unsigned int w,
         return 1;
     }
 
-    fb_wait_vblank();
+    /* Some VBE linear modes have no live VGA retrace status. After two
+       failed edge probes, back off for one second before checking again. */
+    static unsigned misses, retry_tick;
+    if (misses<2 || (int)(timer_get_ticks()-retry_tick)>=0) {
+        if (fb_wait_vblank()) misses=0;
+        else {
+            if (misses<2) ++misses;
+            retry_tick=timer_get_ticks()+timer_get_hz();
+        }
+    }
     for (unsigned int py = 0; py < h; py++) {
         volatile u32* dst =
             (volatile u32*)(fb->base + (y + py) * fb->pitch + x * 4u);

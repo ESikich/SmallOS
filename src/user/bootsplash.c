@@ -4,6 +4,31 @@
 #include "stdlib.h"
 #include "sys/stat.h"
 #include "unistd.h"
+#ifdef WYSE_PACKED_SPLASH
+#include "puff.h"
+
+/* The image builder uses gzip -n, a single member with a fixed header. */
+static int unpack_splash(unsigned char** data, unsigned int* size) {
+    const unsigned char* src = *data;
+    if (*size < 18 || src[2] != 8 || src[3] != 0) return 0;
+    const unsigned char* end = src + *size;
+    unsigned long expected = end[-4] | ((unsigned long)end[-3] << 8) |
+                             ((unsigned long)end[-2] << 16) | ((unsigned long)end[-1] << 24);
+    if (expected < 54 || expected > 16u * 1024u * 1024u) return 0;
+    unsigned char* bmp = malloc(expected);
+    unsigned long written = expected;
+    unsigned long consumed = *size - 18;
+    if (!bmp || puff(bmp, &written, src + 10, &consumed) ||
+        written != expected || consumed != *size - 18) {
+        free(bmp);
+        return 0;
+    }
+    free(*data);
+    *data = bmp;
+    *size = written;
+    return 1;
+}
+#endif
 
 static int read_file(const char* path, unsigned char** out_data, unsigned int* out_size) {
     struct stat st;
@@ -124,6 +149,12 @@ static int show_splash(const char* path) {
     if (!read_file(path, &data, &size)) {
         return 0;
     }
+#ifdef WYSE_PACKED_SPLASH
+    if (size >= 2 && data[0] == 0x1f && data[1] == 0x8b && !unpack_splash(&data, &size)) {
+        free(data);
+        return 0;
+    }
+#endif
     if (bmp_parse(data, size, &bmp) != BMP_OK) {
         free(data);
         return 0;
@@ -138,15 +169,14 @@ static int show_splash(const char* path) {
         return 0;
     }
 
-    gfx_present(&gfx);
+    int presented = gfx_present(&gfx) >= 0;
     gfx_close(&gfx);
     free(data);
-    return 1;
+    return presented;
 }
 
 void _start(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1] : "boot/splash.bmp";
 
-    (void)show_splash(path);
-    exit(0);
+    exit(show_splash(path) ? 0 : 1);
 }

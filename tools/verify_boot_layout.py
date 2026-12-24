@@ -82,7 +82,10 @@ def main() -> int:
     kernel_bin_size = args.kernel_bin.stat().st_size
     kernel_sectors = (kernel_bin_size + boot_sector_size - 1) // boot_sector_size
     kernel_load_end = kernel_offset + kernel_sectors * boot_sector_size
-    kernel_limit = min(loader2_load_addr, stage2_stack_top_phys)
+    bounce_addr = parse_equ(loader2_asm, "RAMDISK_BOUNCE_SEG") << 4
+    expect(bounce_addr + 65536 <= loader2_load_addr,
+           "BIOS disk transfer buffer overlaps stage 2")
+    kernel_limit = min(loader2_load_addr, stage2_stack_top_phys, bounce_addr)
     max_kernel_sectors = (kernel_limit - kernel_offset) // boot_sector_size
     max_kernel_size = max_kernel_sectors * boot_sector_size
 

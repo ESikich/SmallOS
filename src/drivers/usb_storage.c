@@ -231,7 +231,10 @@ static block_device_t s_usb_storage_block = {
 
 int usb_storage_init(void) {
     s_ready = 0;
-    if (!usb_find_mass_storage(&s_mass_dev)) {
+    usb_bus_lock_hid_suspended();
+    int found = usb_find_mass_storage(&s_mass_dev);
+    usb_bus_unlock_hid_suspended();
+    if (!found) {
         return 0;
     }
     if (!scsi_inquiry()) {

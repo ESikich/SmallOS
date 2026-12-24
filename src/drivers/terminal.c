@@ -255,10 +255,12 @@ void terminal_set_backend(const terminal_backend_t* backend) {
     utf8_decoder_reset(&utf8_decoder);
 }
 
-void terminal_set_display_enabled(int enabled) {
+int terminal_set_display_enabled(int enabled) {
+    int previous = display_enabled;
     display_enabled = enabled ? 1 : 0;
     esc_state = 0;
     utf8_decoder_reset(&utf8_decoder);
+    return previous;
 }
 
 void terminal_set_output_hook(terminal_output_hook_t hook) {

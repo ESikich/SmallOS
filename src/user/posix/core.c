@@ -45,6 +45,7 @@
 #include "stdarg.h"
 #include "user_syscall.h"
 #include "uapi_time.h"
+#include "path_normalize.h"
 
 int errno = 0;
 int h_errno = 0;
@@ -1048,82 +1049,22 @@ unsigned int alarm(unsigned int seconds) {
 }
 
 char* realpath(const char* path, char* resolved_path) {
-    char cwd[128];
-    char comps[16][32];
-    const char* sources[2];
-    int source_count = 0;
-    int count = 0;
-    unsigned int pos = 0;
-
+    char cwd[128] = {0};
+    char result[128] = "/";
     if (!path || !*path) {
         set_errno(EINVAL);
         return 0;
     }
-    if (!resolved_path) {
-        resolved_path = (char*)malloc(128);
-        if (!resolved_path) {
-            set_errno(ENOMEM);
-            return 0;
-        }
+    if (path[0] != '/' && path[0] != '\\' && !getcwd(cwd, sizeof(cwd))) return 0;
+    if (!smallos_path_join(cwd, path, result + 1, sizeof(result) - 1)) {
+        set_errno(ENAMETOOLONG);
+        return 0;
     }
-
-    if (path[0] != '/') {
-        if (!getcwd(cwd, sizeof(cwd))) {
-            return 0;
-        }
-        sources[source_count++] = cwd;
+    if (!resolved_path && !(resolved_path = malloc(sizeof(result)))) {
+        set_errno(ENOMEM);
+        return 0;
     }
-    sources[source_count++] = path;
-
-    for (int s = 0; s < source_count; s++) {
-        const char* cursor = sources[s];
-        while (*cursor) {
-            char component[32];
-            int len = 0;
-
-            while (*cursor == '/' || *cursor == '\\') cursor++;
-            if (*cursor == '\0') break;
-
-            while (cursor[len] && cursor[len] != '/' && cursor[len] != '\\') {
-                if (len >= 31) {
-                    set_errno(ENAMETOOLONG);
-                    return 0;
-                }
-                component[len] = cursor[len];
-                len++;
-            }
-            component[len] = '\0';
-            cursor += len;
-
-            if (strcmp(component, ".") == 0) {
-                continue;
-            }
-            if (strcmp(component, "..") == 0) {
-                if (count > 0) count--;
-                continue;
-            }
-            if (count >= 16) {
-                set_errno(ENAMETOOLONG);
-                return 0;
-            }
-            strcpy(comps[count++], component);
-        }
-    }
-
-    resolved_path[pos++] = '/';
-    for (int i = 0; i < count; i++) {
-        unsigned int len = strlen(comps[i]);
-        if (pos + len + (i + 1 < count ? 1u : 0u) + 1u > 128u) {
-            set_errno(ENAMETOOLONG);
-            return 0;
-        }
-        memcpy(resolved_path + pos, comps[i], len);
-        pos += len;
-        if (i + 1 < count) {
-            resolved_path[pos++] = '/';
-        }
-    }
-    resolved_path[pos] = '\0';
+    strcpy(resolved_path, result);
     return resolved_path;
 }
 

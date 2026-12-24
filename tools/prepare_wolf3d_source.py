@@ -348,6 +348,21 @@ def build_wl1_data_graphics_header() -> bytes:
 
 def normalize_c_source(data: bytes) -> bytes:
     data = data.replace(b"\x1a", b"")
+    # The DOS UI temporarily wrote a NUL into its caller's string at each
+    # newline. ELF string literals are read-only, including merged suffixes.
+    def split_print_lines(match: re.Match) -> bytes:
+        body = match.group()
+        body = body.replace(b"*se = '\\0';",
+                            b"char line[se - s + 1];\n"
+                            b"\t\tmemcpy(line, s, se - s);\n"
+                            b"\t\tline[se - s] = '\\0';")
+        body = body.replace(b"USL_MeasureString(s,", b"USL_MeasureString(line,")
+        body = body.replace(b"USL_DrawString(s);", b"USL_DrawString(line);")
+        body = body.replace(b"US_CPrintLine(s);", b"US_CPrintLine(line);")
+        return body.replace(b"\t\t\t*se = c;\n", b"")
+
+    data = re.sub(rb"(?ms)^US_(?:CPrint|Print)\(char far \*s\)\n\{.*?^\}",
+                  split_print_lines, data)
     data = XMS_CHECK_FUNC.sub(
         b"boolean MML_CheckForXMS (void)\n{\n\tnumUMBs = 0;\n\treturn false;\n}",
         data,

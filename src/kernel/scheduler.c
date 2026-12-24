@@ -211,6 +211,7 @@ void sched_start(process_t* first_proc) {
 }
 
 void sched_tick(unsigned int esp) {
+    int relinquished = 0;
     s_tick_count++;
 
     /* Always refresh the current task's saved resume point. */
@@ -218,13 +219,15 @@ void sched_tick(unsigned int esp) {
         process_t* current = s_table[s_current_idx];
         current->sched_esp = esp;
         current->cpu_ticks++;
+        /* Snapshot before waking sleepers. A task that parked until this
+           tick has surrendered the remainder of its quantum, even if its
+           deadline makes it runnable again on this very interrupt. */
+        relinquished = current->state != PROCESS_STATE_RUNNING;
     }
 
     sched_wake_sleepers(timer_get_ticks());
 
-    if (s_current_idx >= 0 && s_current_idx < s_count &&
-        s_table[s_current_idx] &&
-        s_table[s_current_idx]->state != PROCESS_STATE_RUNNING) {
+    if (relinquished) {
         s_tick_count = 0;
         sched_do_switch(esp);
         return;

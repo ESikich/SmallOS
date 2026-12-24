@@ -1,4 +1,8 @@
 #include "usb.h"
+#ifdef WYSE_NES_PAD
+extern int wyse_pad_descriptor(const unsigned char *,unsigned);
+extern void wyse_pad_packet(const unsigned char *,unsigned);
+#endif
 
 #include "keyboard.h"
 #include "mouse.h"
@@ -23,6 +27,7 @@
 #define UHCI_BAR_IO_BASE 0x20u
 
 #define PCI_COMMAND_MEMORY 0x0002u
+#define PCI_COMMAND_BUS_MASTER 0x0004u
 
 #define OHCI_HC_CONTROL       0x04u
 #define OHCI_HC_COMMAND_STATUS 0x08u
@@ -51,6 +56,7 @@
 #define OHCI_CONTROL_INTERRUPT_ROUTING 0x00000100u
 #define OHCI_CMD_CLF          0x00000002u
 #define OHCI_CMD_BLF          0x00000004u
+#define OHCI_CMD_OWNERSHIP    0x00000008u
 #define OHCI_INT_ALL          0xC000007Fu
 #define OHCI_RHDA_NPS         0x00000200u
 #define OHCI_RHDA_PSM         0x00000100u
@@ -161,6 +167,7 @@ typedef struct {
     unsigned int packet_size;
     unsigned int interval;
     unsigned int protocol;
+    unsigned int pad_report_size;
     int has_saved_state;
     ohci_saved_state_t saved_state;
 } usb_mouse_dev_t;
@@ -1236,6 +1243,19 @@ static int usb_parse_hid_config(const u8* data,
 
         if (dtype == 4u && dlen >= 9u) {
             protocol = data[i + 7u];
+#ifdef WYSE_NES_PAD
+            /* Share the mouse interrupt slot with a non-boot HID gamepad. */
+            if (desired_protocol==USB_HID_PROTOCOL_MOUSE && protocol==0 && data[i+6u]==0 &&
+                data[i+5u]==USB_CLASS_HID) {
+                in_hid_interface=1;
+                out->interface_number=data[i+2u];
+                out->protocol=USB_HID_PROTOCOL_MOUSE;
+                out->pad_report_size=0;
+                i+=dlen;
+                continue;
+            }
+#endif
+            out->pad_report_size=0;
             in_hid_interface =
                 data[i + 5u] == USB_CLASS_HID &&
                 (protocol == USB_HID_PROTOCOL_KEYBOARD ||
@@ -1245,7 +1265,12 @@ static int usb_parse_hid_config(const u8* data,
                 out->interface_number = data[i + 2u];
                 out->protocol = protocol;
             }
+#ifdef WYSE_NES_PAD
+        } else if (in_hid_interface && protocol==0 && dtype==0x21 && dlen>=9 && data[i+6]==0x22) {
+            out->pad_report_size=data[i+7]|(data[i+8]<<8);
+#endif
         } else if (dtype == 5u && dlen >= 7u && in_hid_interface) {
+            if (!protocol && !out->pad_report_size) return 0;
             if ((data[i + 2u] & USB_ENDPOINT_DIR_IN) &&
                 ((data[i + 3u] & 0x03u) == USB_ENDPOINT_TYPE_INTERRUPT)) {
                 unsigned int packet_size;
@@ -1266,6 +1291,7 @@ static int usb_parse_hid_config(const u8* data,
                     return 0;
                 }
 
+                if (out->pad_report_size && packet_size>report_cap) return 0;
                 out->packet_size = packet_size;
                 if (out->packet_size == 0 || out->packet_size > report_cap) {
                     out->packet_size = report_cap;
@@ -1309,7 +1335,11 @@ static int usb_parse_mass_storage_config(const u8* data,
             unsigned int attrs = data[i + 3u] & 0x03u;
             unsigned int mps = (unsigned int)data[i + 4u] |
                                ((unsigned int)data[i + 5u] << 8);
-            if (attrs == USB_ENDPOINT_TYPE_BULK && mps != 0u) {
+            /* Some sticks keep their high-speed descriptor after the Geode
+             * hands the port to OHCI. Bulk transfers here run at full speed. */
+            if (mps == 512u) mps = 64u;
+            if (attrs == USB_ENDPOINT_TYPE_BULK &&
+                (mps == 8u || mps == 16u || mps == 32u || mps == 64u)) {
                 if (ep & USB_ENDPOINT_DIR_IN) {
                     out->bulk_in_endpoint = ep & 0x0Fu;
                     out->bulk_in_packet_size = mps;
@@ -1648,6 +1678,14 @@ static int usb_try_hid_on_port(volatile u32* regs,
     if (s_usb_mouse_log) terminal_puts("ok\n");
 
     if (s_usb_mouse_log) terminal_puts("usbmouse: hid init... ");
+#ifdef WYSE_NES_PAD
+    if (out->pad_report_size) {
+        len=out->pad_report_size;
+        if (len>sizeof s_usb_buf || !ohci_control_transfer(regs,address,low_speed,mps,
+            0x81u,USB_REQ_GET_DESCRIPTOR,0x2200,out->interface_number,len,s_usb_buf,&len) ||
+            len!=out->pad_report_size || !wyse_pad_descriptor(s_usb_buf,len)) return 0;
+    } else
+#endif
     (void)ohci_control_transfer(regs, address, low_speed, mps,
                                 0x21u, USB_REQ_SET_PROTOCOL,
                                 0, (unsigned short)out->interface_number,
@@ -1786,6 +1824,61 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     return 1;
 }
 
+#ifdef WYSE_NES_PAD
+/* The BIOS can leave a high-speed boot disk on the Geode's EHCI sibling.
+ * SmallOS drives bulk storage through OHCI after BIOS disk I/O ends. */
+static void usb_route_companion_ports(const pci_device_t* ohci) {
+    for (unsigned int i = 0; i < s_usb_controller_count; i++) {
+        usb_controller_t* ehci = &s_usb_controllers[i];
+        if (!ehci->regs || ehci->pci.prog_if != USB_PROG_EHCI ||
+            ehci->pci.bus != ohci->bus || ehci->pci.slot != ohci->slot) {
+            continue;
+        }
+        volatile u8* cap = (volatile u8*)ehci->regs;
+        volatile u32* op = (volatile u32*)(cap + cap[0]);
+        for (unsigned int port = 0; port < ehci->ports; port++) {
+            volatile u32* portsc = &op[EHCI_OP_PORT_BASE / 4u + port];
+            u32 status = *portsc;
+            if ((status & 1u) && !(status & (1u << 13))) {
+                *portsc = (status & ~0x2Eu) | (1u << 13);
+            }
+        }
+        op[0x40u / 4u] = 0; /* CONFIGFLAG: route ports to companions */
+        (void)op[0x40u / 4u];
+    }
+}
+
+/* Called during the boot storage probe with the PIT interrupt enabled. */
+static int ohci_wait_clear(volatile u32* reg, u32 mask, unsigned int ms) {
+    u32 end = timer_get_ticks() + timer_ms_to_ticks_round_up(ms);
+    while (*reg & mask) {
+        if ((int)(timer_get_ticks() - end) >= 0) return 0;
+    }
+    return 1;
+}
+
+static void ohci_boot_delay(unsigned int ms) {
+    u32 end = timer_get_ticks() + timer_ms_to_ticks_round_up(ms);
+    while ((int)(timer_get_ticks() - end) < 0) __asm__ volatile("hlt");
+}
+
+static int ohci_start_boot_storage(usb_controller_t* ctrl) {
+    volatile u32* regs = ctrl->regs;
+    if (regs[OHCI_HC_CONTROL / 4] & OHCI_CONTROL_INTERRUPT_ROUTING) {
+        regs[OHCI_HC_COMMAND_STATUS / 4] = OHCI_CMD_OWNERSHIP;
+        if (!ohci_wait_clear(&regs[OHCI_HC_CONTROL / 4], OHCI_CONTROL_INTERRUPT_ROUTING, 1000)) {
+            terminal_puts("usbms: BIOS retained OHCI ownership\n");
+            return 0;
+        }
+    }
+    usb_route_companion_ports(&ctrl->pci);
+    const pci_device_t* dev = &ctrl->pci;
+    unsigned short cmd = pci_read_config_word(dev->bus, dev->slot, dev->func, 4);
+    pci_write_config_word(dev->bus, dev->slot, dev->func, 4, cmd | PCI_COMMAND_BUS_MASTER);
+    return 1;
+}
+#endif
+
 int usb_find_mass_storage(usb_mass_device_t* out) {
     int old_log = s_usb_mouse_log;
 
@@ -1803,6 +1896,9 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             continue;
         }
 
+#ifdef WYSE_NES_PAD
+        if (!ohci_start_boot_storage(ctrl)) continue;
+#endif
         regs = ctrl->regs;
         ohci_quiet_interrupts(regs);
         regs[OHCI_HC_CONTROL / 4u] =
@@ -1810,6 +1906,9 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             OHCI_CONTROL_CLE | OHCI_CONTROL_BLE | OHCI_CONTROL_USB_OPERATIONAL;
         ohci_bind_hcca(regs);
         ohci_power_root_hub_quiet(regs);
+#ifdef WYSE_NES_PAD
+        ohci_boot_delay(100 + 2 * (regs[OHCI_HC_RH_DESC_A / 4] >> 24));
+#endif
 
         ports = ctrl->ports;
         if (ports == 0u) {
@@ -1823,6 +1922,10 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             if (!(st & OHCI_PORT_CCS)) {
                 continue;
             }
+            if ((s_usb_keyboard_active && s_usb_keyboard_active_dev.regs == regs &&
+                 s_usb_keyboard_active_dev.port_index == port) ||
+                (s_usb_mouse_active && s_usb_mouse_active_dev.regs == regs &&
+                 s_usb_mouse_active_dev.port_index == port)) continue;
             address = usb_alloc_address(i);
             if (address == 0u) {
                 break;
@@ -2601,6 +2704,16 @@ static int usb_mouse_poll_once_echo(int echo) {
     s_usb_mouse_last_cc = (s_intr_td[0].control >> OHCI_TD_CC_SHIFT) & 0xFu;
     if (ohci_td_ok(&s_intr_td[0])) {
         s_usb_mouse_report_count++;
+#ifdef WYSE_NES_PAD
+        if (s_usb_mouse_active_dev.pad_report_size) {
+            unsigned received=s_usb_mouse_active_dev.packet_size;
+            if (s_intr_td[0].cbp) received=s_intr_td[0].cbp-(u32)s_report_buf;
+            if (received && received<=s_usb_mouse_active_dev.packet_size)
+                wyse_pad_packet(s_report_buf,received);
+            usb_mouse_queue_intr_td(&s_usb_mouse_active_dev);
+            return 1;
+        }
+#endif
         buttons = s_report_buf[0] & 0x07u;
         dx = (int)(signed char)s_report_buf[1];
         dy = (int)(signed char)s_report_buf[2];
@@ -2641,6 +2754,9 @@ static int usb_mouse_poll_once_echo(int echo) {
         terminal_put_hex(s_intr_td[0].control);
         terminal_putc('\n');
     }
+#ifdef WYSE_NES_PAD
+    if (s_usb_mouse_active_dev.pad_report_size) wyse_pad_packet(0,0);
+#endif
     s_usb_mouse_fail_count++;
     if (s_usb_service_active) {
         s_usb_mouse_active = 0;
@@ -2848,11 +2964,11 @@ static int usb_hid_service_open(int log_terminal) {
                     s_usb_mouse_report_count = 0;
                     s_usb_mouse_fail_count = 0;
                     s_usb_mouse_last_cc = OHCI_TD_CC_NOT_ACCESSED;
-                    mouse_enable_external_source();
+                    if (!dev.pad_report_size) mouse_enable_external_source();
                     usb_init_interrupt_ed(&s_usb_mouse_active_dev, &s_intr_ed, s_intr_td);
                     usb_mouse_queue_intr_td(&s_usb_mouse_active_dev);
                     if (log_terminal) {
-                        terminal_puts("usb: boot mouse port=");
+                        terminal_puts(dev.pad_report_size ? "usb: gamepad port=" : "usb: boot mouse port=");
                         terminal_put_uint(port + 1u);
                         terminal_putc('\n');
                     }
