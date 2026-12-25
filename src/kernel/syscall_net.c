@@ -1765,6 +1765,11 @@ int sys_net_op_impl(sys_net_op_request_t* user_req) {
         return dhcp_configure() ? 1 : 0;
     case SYS_NET_OP_CONFIGURE:
         if (req.target_ip == 0u) return -EINVAL;
+#ifdef SMALLOS_NIC_ON_DEMAND
+        /* A minimal boot can omit DHCP and background network tasks.
+           Bind the adapter on the first explicit static configuration. */
+        if (!nic_mac() && !nic_init()) return -ENODEV;
+#endif
         net_ipv4_configure(req.target_ip, req.netmask, req.gateway, req.dns,
                            req.dhcp_server, req.lease_seconds);
         return 1;
