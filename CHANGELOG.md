@@ -16,6 +16,7 @@ wrappers in `src/user/posix`.
   * Filesystem operations hold the volume from start to finish, so the USB input service cannot run in the middle of one.
   * The stick search waits out port resets and retries, which fixes boots that occasionally reported no storage.
   * Added a write-through block cache for USB reads.
+  * `usb_storage_init_exclusive()` opens the stick only when it is the one USB disk present. It refuses a second disk, a hub, or a device it cannot identify, for tools that write whole images.
   * Editor saves write a temporary file and rename it over the original. Renaming onto an existing file now replaces it, and both names stay safe to remove if power fails midway.
   * A directory that cannot be read is no longer taken as proof that a name is absent when adding a name or undoing a failed rename.
   * A `close` that cannot write its data returns an error and still releases the descriptor.

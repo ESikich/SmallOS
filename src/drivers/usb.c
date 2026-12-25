@@ -107,6 +107,7 @@ extern void wyse_pad_packet(const unsigned char *,unsigned);
 #define USB_HID_PROTOCOL_KEYBOARD 0x01u
 #define USB_HID_PROTOCOL_MOUSE 0x02u
 #define USB_CLASS_MASS_STORAGE 0x08u
+#define USB_CLASS_HUB          0x09u
 #define USB_MASS_SUBCLASS_SCSI 0x06u
 #define USB_MASS_PROTOCOL_BOT  0x50u
 
@@ -1858,6 +1859,19 @@ static int usb_try_hid_on_port(volatile u32* regs,
     return 1;
 }
 
+/* What a connected root port turned out to hold. */
+#define USB_PORT_UNKNOWN (-1) /* no answer, a hub, or storage without BOT */
+#define USB_PORT_OTHER   0
+#define USB_PORT_DISK    1
+
+static int usb_config_has_storage(const u8* data, unsigned int len) {
+    for (unsigned int i = 0; i + 2u <= len && data[i] >= 2u; i += data[i]) {
+        if (data[i + 1u] == 4u && i + 9u <= len &&
+            data[i + 5u] == USB_CLASS_MASS_STORAGE) return 1;
+    }
+    return 0;
+}
+
 static int usb_try_mass_on_port(usb_controller_t* ctrl,
                                 unsigned int ctrl_index,
                                 unsigned int port,
@@ -1869,15 +1883,17 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     unsigned int mps = 8;
     unsigned int total_len;
     unsigned int config_value;
+    int hub;
+    int whole;
 
     if (!regs || address == 0u || address > 127u) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
     if (!ohci_reset_port(regs, port, &low_speed)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
     if (low_speed) {
-        return 0;
+        return USB_PORT_OTHER;
     }
     /* USB gives a device 10 ms to recover from a reset. */
     ohci_wait_frames(regs, 10u);
@@ -1888,7 +1904,7 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
                                0x80u, USB_REQ_GET_DESCRIPTOR,
                                (USB_DESC_DEVICE << 8), 0, 8u,
                                s_usb_buf, &len)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
     mps = s_usb_buf[7u] ? s_usb_buf[7u] : 8u;
     if (mps > 64u) mps = 8u;
@@ -1896,7 +1912,7 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     if (!ohci_control_transfer(regs, 0, low_speed, mps,
                                0x00u, USB_REQ_SET_ADDRESS,
                                (unsigned short)address, 0, 0, 0, 0)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
     for (unsigned int i = 0; i < 3u; i++) {
         ohci_wait_frame();
@@ -1908,8 +1924,9 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
                                0x80u, USB_REQ_GET_DESCRIPTOR,
                                (USB_DESC_DEVICE << 8), 0, 18u,
                                s_usb_buf, &len)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
+    hub = s_usb_buf[4u] == USB_CLASS_HUB;
 
     k_memset(s_usb_buf, 0, sizeof(s_usb_buf));
     len = 9u;
@@ -1917,11 +1934,12 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
                                0x80u, USB_REQ_GET_DESCRIPTOR,
                                (USB_DESC_CONFIGURATION << 8), 0, 9u,
                                s_usb_buf, &len)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
     total_len = (unsigned int)s_usb_buf[2u] | ((unsigned int)s_usb_buf[3u] << 8);
     config_value = s_usb_buf[5u];
-    if (total_len > sizeof(s_usb_buf)) total_len = sizeof(s_usb_buf);
+    whole = total_len <= sizeof(s_usb_buf);
+    if (!whole) total_len = sizeof(s_usb_buf);
 
     k_memset(s_usb_buf, 0, sizeof(s_usb_buf));
     len = total_len;
@@ -1930,7 +1948,7 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
                                (USB_DESC_CONFIGURATION << 8), 0,
                                (unsigned short)total_len,
                                s_usb_buf, &len)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
 
     k_memset(out, 0, sizeof(*out));
@@ -1942,13 +1960,16 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     out->port_index = port;
     out->control_packet_size = mps;
     if (!usb_parse_mass_storage_config(s_usb_buf, len, out)) {
-        return 0;
+        if (hub || !whole || len < total_len || usb_config_has_storage(s_usb_buf, len)) {
+            return USB_PORT_UNKNOWN;
+        }
+        return USB_PORT_OTHER;
     }
 
     if (!ohci_control_transfer(regs, address, low_speed, mps,
                                0x00u, USB_REQ_SET_CONFIGURATION,
                                (unsigned short)config_value, 0, 0, 0, 0)) {
-        return 0;
+        return USB_PORT_UNKNOWN;
     }
     for (unsigned int i = 0; i < 20u; i++) {
         ohci_wait_frame();
@@ -1965,7 +1986,7 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     terminal_puts(" out=");
     terminal_put_uint(out->bulk_out_endpoint);
     terminal_putc('\n');
-    return 1;
+    return USB_PORT_DISK;
 }
 
 /* The BIOS can leave a high-speed boot disk on the OHCI's EHCI sibling.
@@ -2021,8 +2042,15 @@ static int ohci_start_boot_storage(usb_controller_t* ctrl) {
     return 1;
 }
 
-int usb_find_mass_storage(usb_mass_device_t* out) {
+/*
+ * Find the first disk. With exclusive set, look at every port instead and
+ * refuse unless there is one disk and everything else is known not to be one.
+ */
+static int usb_search_mass_storage(usb_mass_device_t* out, int exclusive) {
+    usb_mass_device_t dev;
     int old_log = s_usb_mouse_log;
+    unsigned int disks = 0;
+    int refused = 0;
 
     if (!out) {
         return 0;
@@ -2033,12 +2061,16 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
         usb_controller_t* ctrl = &s_usb_controllers[i];
         volatile u32* regs;
         u32 ports;
+        u32 settled = 0;
 
         if (!ctrl->present || ctrl->pci.prog_if != USB_PROG_OHCI || !ctrl->regs) {
             continue;
         }
 
-        if (!ohci_start_boot_storage(ctrl)) continue;
+        if (!ohci_start_boot_storage(ctrl)) {
+            refused = 1;
+            continue;
+        }
         regs = ctrl->regs;
         ohci_quiet_interrupts(regs);
         regs[OHCI_HC_CONTROL / 4u] =
@@ -2059,34 +2091,66 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             u32 port = scan % ports;
             u32 st = regs[(OHCI_HC_RH_PORT_BASE + port * 4u) / 4u];
             unsigned int address;
+            int result;
             if (scan != 0u && port == 0u) {
                 ohci_boot_delay(100);
                 st = regs[(OHCI_HC_RH_PORT_BASE + port * 4u) / 4u];
             }
-            if (!(st & OHCI_PORT_CCS)) {
+            if (!(st & OHCI_PORT_CCS) || (settled & (1u << port))) {
                 continue;
             }
             if ((s_usb_keyboard_active && s_usb_keyboard_active_dev.regs == regs &&
                  s_usb_keyboard_active_dev.port_index == port) ||
                 (s_usb_mouse_active && s_usb_mouse_active_dev.regs == regs &&
-                 s_usb_mouse_active_dev.port_index == port)) continue;
+                 s_usb_mouse_active_dev.port_index == port)) {
+                settled |= 1u << port;
+                continue;
+            }
             address = usb_alloc_address(i);
             if (address == 0u) {
                 break;
             }
-            if (usb_try_mass_on_port(ctrl, i, port, out, address)) {
-                s_usb_storage_active = 1;
-                s_usb_storage_controller_index = i;
-                s_usb_storage_port_index = port;
-                s_usb_mouse_log = old_log;
-                return 1;
-            }
+            result = usb_try_mass_on_port(ctrl, i, port, &dev, address);
+            if (exclusive && result != USB_PORT_UNKNOWN) settled |= 1u << port;
+            if (result != USB_PORT_DISK || disks++) continue;
+            *out = dev;
+            if (!exclusive) goto done;
+        }
+
+        for (u32 port = 0; exclusive && port < ports; port++) {
+            u32 st = regs[(OHCI_HC_RH_PORT_BASE + port * 4u) / 4u];
+            if (!(st & OHCI_PORT_CCS) || (settled & (1u << port))) continue;
+            terminal_puts("usbms: refused, unidentified device on port=");
+            terminal_put_uint(port + 1u);
+            terminal_putc('\n');
+            refused = 1;
         }
     }
 
+done:
+
     s_usb_mouse_log = old_log;
-    terminal_puts("usbms: no OHCI BOT storage found\n");
-    return 0;
+    if (!disks) {
+        terminal_puts("usbms: no OHCI BOT storage found\n");
+        return 0;
+    }
+    if (exclusive && disks > 1u) {
+        terminal_puts("usbms: refused, more than one USB disk\n");
+        return 0;
+    }
+    if (exclusive && refused) return 0;
+    s_usb_storage_active = 1;
+    s_usb_storage_controller_index = out->controller_index;
+    s_usb_storage_port_index = out->port_index;
+    return 1;
+}
+
+int usb_find_mass_storage(usb_mass_device_t* out) {
+    return usb_search_mass_storage(out, 0);
+}
+
+int usb_find_only_mass_storage(usb_mass_device_t* out) {
+    return usb_search_mass_storage(out, 1);
 }
 
 static void usb_print_device_descriptor(const u8* data, unsigned int len) {

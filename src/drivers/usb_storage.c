@@ -458,12 +458,13 @@ static block_device_t s_usb_storage_block = {
     .busy = usb_storage_busy
 };
 
-int usb_storage_init(void) {
+static int storage_init(int exclusive) {
     s_ready = 0;
     s_flush_unsupported = 0;
     cache_reset();
     usb_bus_lock_hid_suspended();
-    int found = usb_find_mass_storage(&s_mass_dev);
+    int found = exclusive ? usb_find_only_mass_storage(&s_mass_dev)
+                          : usb_find_mass_storage(&s_mass_dev);
     usb_bus_unlock_hid_suspended();
     if (!found) {
         return 0;
@@ -506,6 +507,14 @@ int usb_storage_init(void) {
     terminal_put_uint(s_sector_size);
     terminal_puts(s_usb_storage_block.read_only ? " write-protected\n" : " read/write\n");
     return 1;
+}
+
+int usb_storage_init(void) {
+    return storage_init(0);
+}
+
+int usb_storage_init_exclusive(void) {
+    return storage_init(1);
 }
 
 block_device_t* usb_storage_block_device(void) {
