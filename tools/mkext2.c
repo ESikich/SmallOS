@@ -5,7 +5,8 @@
  *   mkext2 output.img [dest=]source ... dir/ ...
  *
  * Produces a deterministic 32 MB raw ext2 volume with 4 KiB blocks,
- * 128-byte inodes, one block group, and native directory names.
+ * 128-byte inodes and native directory names. It has one short block group.
+ * On a disk with room, SmallOS adds a journal and more groups by itself.
  */
 
 #include <ctype.h>
@@ -19,7 +20,8 @@
 #define TOTAL_BYTES          (TOTAL_SIZE_MB * 1024u * 1024u)
 #define BLOCK_SIZE           4096u
 #define TOTAL_BLOCKS         (TOTAL_BYTES / BLOCK_SIZE)
-#define TOTAL_INODES         1024u
+#define TOTAL_INODES         4096u
+#define BLOCKS_PER_GROUP     (BLOCK_SIZE * 8u)
 #define INODE_SIZE           128u
 #define ROOT_INO             2u
 #define FIRST_NONRES_INO     11u
@@ -29,8 +31,8 @@
 #define BLOCK_BITMAP_BLOCK   2u
 #define INODE_BITMAP_BLOCK   3u
 #define INODE_TABLE_BLOCK    4u
-#define INODE_TABLE_BLOCKS   32u
-#define FIRST_DATA_BLOCK     36u
+#define INODE_TABLE_BLOCKS   (TOTAL_INODES * INODE_SIZE / BLOCK_SIZE)
+#define FIRST_DATA_BLOCK     (INODE_TABLE_BLOCK + INODE_TABLE_BLOCKS)
 
 #define EXT2_S_IFREG         0x8000u
 #define EXT2_S_IFDIR         0x4000u
@@ -533,17 +535,18 @@ static void write_superblock(void) {
     put_u32(sb, 20, 0);
     put_u32(sb, 24, 2);
     put_u32(sb, 28, 2);
-    put_u32(sb, 32, TOTAL_BLOCKS);
-    put_u32(sb, 36, TOTAL_BLOCKS);
+    put_u32(sb, 32, BLOCKS_PER_GROUP);
+    put_u32(sb, 36, BLOCKS_PER_GROUP);
     put_u32(sb, 40, TOTAL_INODES);
     put_u16(sb, 56, SUPER_MAGIC);
     put_u16(sb, 58, 1);
     put_u32(sb, 76, 1);
     put_u32(sb, 84, FIRST_NONRES_INO);
     put_u16(sb, 88, INODE_SIZE);
-    put_u32(sb, 92, 2);
-    put_u32(sb, 96, 0x2);
-    put_u32(sb, 100, 0x2);
+    put_u32(sb, 92, 0);
+    put_u32(sb, 96, 0x2);                /* file types in directories */
+    put_u32(sb, 100, 0x3);               /* sparse superblocks, large files */
+    memcpy(sb + 104, "SmallOS ext2 vol", 16);
 }
 
 static u32 count_directories(node_t* node) {

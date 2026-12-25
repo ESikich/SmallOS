@@ -28,7 +28,8 @@ BusyBox-backed Unix compatibility layer inside the guest.
   control, pipes, descriptor duplication, heap growth, time, framebuffer
   display, input, sockets, polling, and timer/signalfd-style shims.
 - ATA and USB mass-storage block devices with an ext2-backed VFS. ATA is
-  writable; USB BOT/SCSI storage is mounted read-only today. The generated
+  writable, and so is USB BOT/SCSI storage unless it is write-protected. The
+  volume grows to fill its partition and keeps an ext3 journal. The generated
   filesystem includes `/bin`, `/usr/bin`, `/usr/sbin`, `/usr/libexec/tests`,
   `/etc`, `/boot`, `/var`, and `/tmp`, with boot diagnostics persisted at
   `/var/log/boot.txt` when the mounted filesystem is writable.
@@ -331,6 +332,7 @@ make smoke-reboot
 make smoke-halt
 make display-smoke
 make gui-unit            # framework boundaries, controls, app models, damage tests
+make ext2-unit           # filesystem journal: power cuts, write errors, growth
 make gui-smoke           # desktop/window/modal workflows, diagnostics, screenshots
 make usb-storage-smoke
 make usb-ramdisk-fallback-smoke

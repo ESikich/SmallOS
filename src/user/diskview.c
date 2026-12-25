@@ -122,9 +122,9 @@ static void append_uint(char* buf, unsigned int* pos, unsigned int cap, unsigned
     }
 }
 
-static void format_mb(char* buf, unsigned int cap, unsigned int bytes) {
+static void format_mb(char* buf, unsigned int cap, unsigned int kb) {
     unsigned int pos = 0;
-    unsigned int tenths = (bytes + 52428u) / 104858u;
+    unsigned int tenths = (kb * 10u + 512u) / 1024u;
 
     buf[0] = '\0';
     append_uint(buf, &pos, cap, tenths / 10u);
@@ -177,7 +177,14 @@ static unsigned int map_cell_size(unsigned int w, unsigned int h, unsigned int c
     return 1u;
 }
 
-static void draw_map(gfx_surface_t* s, const sys_fsinfo_t* info, const unsigned char* map) {
+/* A large volume shares its map between this many cells at most. */
+#define MAP_CELLS 65536u
+#define MAP_CHUNK 32768u
+
+static void draw_map(gfx_surface_t* s, const sys_fsinfo_t* info,
+                     const unsigned char* map, unsigned int per_cell) {
+    unsigned int cells = (info->total_clusters + per_cell - 1u) / per_cell;
+    unsigned int pos = 0;
     unsigned int margin = max_u(16u, min_u(s->width, s->height) / 18u);
     unsigned int title_scale = s->width >= 560u ? 3u : 2u;
     unsigned int text_scale = s->width >= 560u ? 2u : 1u;
@@ -197,7 +204,7 @@ static void draw_map(gfx_surface_t* s, const sys_fsinfo_t* info, const unsigned 
 
     draw_card(s, map_x, map_y, map_w, map_h, COLOR_PANEL);
 
-    cell = map_cell_size(map_w - 4u, map_h - 4u, info->total_clusters);
+    cell = map_cell_size(map_w - 4u, map_h - 4u, cells);
     step = cell + (cell > 1u ? 1u : 0u);
     cols = (map_w - 4u) / step;
     rows = (map_h - 4u) / step;
@@ -208,7 +215,7 @@ static void draw_map(gfx_surface_t* s, const sys_fsinfo_t* info, const unsigned 
         for (unsigned int x = 0; x < cols; x++) {
             unsigned int idx = y * cols + x;
             unsigned int color = COLOR_UNUSED;
-            if (idx < info->total_clusters) {
+            if (idx < cells) {
                 color = map[idx] ? COLOR_USED : COLOR_FREE;
             }
             gfx_fill_rect(s,
@@ -225,8 +232,11 @@ static void draw_map(gfx_surface_t* s, const sys_fsinfo_t* info, const unsigned 
     gfx_fill_rect(s, margin + 130u, s->height - margin - 48u, 18u, 18u, COLOR_FREE);
     draw_text(s, margin + 158u, s->height - margin - 48u, "FREE", text_scale, COLOR_TEXT);
 
-    draw_text(s, margin, s->height - margin - 22u, "1 CELL 4 SECTORS", text_scale, COLOR_MUTED);
-    format_mb(tmp, sizeof(tmp), info->total_bytes);
+    tmp[0] = '\0';
+    append_uint(tmp, &pos, sizeof(tmp), per_cell * (info->cluster_bytes / 1024u));
+    for (const char* p = " KB PER CELL"; *p; p++) append_char(tmp, &pos, sizeof(tmp), *p);
+    draw_text(s, margin, s->height - margin - 22u, tmp, text_scale, COLOR_MUTED);
+    format_mb(tmp, sizeof(tmp), info->total_clusters * (info->cluster_bytes / 1024u));
     draw_text(s, margin + 250u, s->height - margin - 22u, "TOTAL", text_scale, COLOR_MUTED);
     draw_text(s, margin + 340u, s->height - margin - 22u, tmp, text_scale, COLOR_TEXT);
 }
@@ -235,6 +245,8 @@ void _start(int argc, char** argv) {
     sys_fsinfo_t info;
     sys_fsmap_request_t map_req;
     unsigned char* map;
+    unsigned char* chunk;
+    unsigned int per_cell;
     gfx_context_t gfx;
     int rc;
 
@@ -246,21 +258,30 @@ void _start(int argc, char** argv) {
         sys_exit(1);
     }
 
-    map = (unsigned char*)malloc(info.total_clusters);
-    if (!map) {
+    per_cell = (info.total_clusters + MAP_CELLS - 1u) / MAP_CELLS;
+    if (!per_cell) per_cell = 1u;
+    map = (unsigned char*)calloc(MAP_CELLS, 1);
+    chunk = (unsigned char*)malloc(MAP_CHUNK);
+    if (!map || !chunk) {
         u_puts("diskview: out of memory\n");
         sys_exit(1);
     }
 
-    map_req.start_cluster = 0;
-    map_req.max_clusters = info.total_clusters;
-    map_req.states = map;
-    map_req.out_clusters = 0;
-    if (sys_fsmap(&map_req) < 0 || map_req.out_clusters != info.total_clusters) {
-        free(map);
-        u_puts("diskview: could not read filesystem map\n");
-        sys_exit(1);
+    for (unsigned int start = 0; start < info.total_clusters; start += map_req.out_clusters) {
+        map_req.start_cluster = start;
+        map_req.max_clusters = info.total_clusters - start;
+        if (map_req.max_clusters > MAP_CHUNK) map_req.max_clusters = MAP_CHUNK;
+        map_req.states = chunk;
+        map_req.out_clusters = 0;
+        if (sys_fsmap(&map_req) < 0 || map_req.out_clusters == 0u) {
+            u_puts("diskview: could not read filesystem map\n");
+            sys_exit(1);
+        }
+        for (unsigned int i = 0; i < map_req.out_clusters; i++) {
+            if (chunk[i]) map[(start + i) / per_cell] = 1;
+        }
     }
+    free(chunk);
 
     rc = gfx_open(&gfx);
     if (rc == -1) {
@@ -274,7 +295,7 @@ void _start(int argc, char** argv) {
         sys_exit(1);
     }
 
-    draw_map(&gfx.backbuffer, &info, map);
+    draw_map(&gfx.backbuffer, &info, map, per_cell);
     if (gfx_present(&gfx) < 0) {
         gfx_close(&gfx);
         free(map);

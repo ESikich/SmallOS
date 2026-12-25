@@ -260,10 +260,9 @@ ext2-backed file descriptors support:
 - flush
 - close-time writeback
 
-Write-capable ext2 operations require a writable mount. Normal ATA boots are
-writable; USB mass-storage boots currently mount `usb0` read-only, so create,
-truncate, append, rename, unlink, and directory mutation calls fail through the
-ordinary negative-errno paths instead of persisting changes to the stick.
+Write-capable ext2 operations require a writable mount. ATA and USB boots are
+writable. On a write-protected stick, create, truncate, append, rename, unlink,
+and directory mutation calls fail through the ordinary negative-errno paths.
 
 The user-visible fd API is preserved while file writes stream directly through
 ext2 write-at. File offsets, status flags, and cached read data live on the
@@ -271,7 +270,7 @@ shared file description, so duplicated and fork-inherited regular-file
 descriptors share offsets as POSIX code expects.
 
 Current fd-backed regular files are bounded by ext2 free space and the ext2
-driver's safety limit for the 32 MB test volume. The older whole-file
+driver's limit of 1 GiB per file. The older whole-file
 `ext2_load()` helper still has a 1 MB static-buffer limit, so runtime file IO
 should prefer descriptors when it needs seek, append, writes, or larger
 readback.

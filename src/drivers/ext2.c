@@ -12,19 +12,48 @@
 #define SECTOR_SIZE          512u
 #define EXT2_BLOCK_SIZE      4096u
 #define EXT2_SECTORS_PER_BLOCK (EXT2_BLOCK_SIZE / SECTOR_SIZE)
-#define EXT2_TOTAL_BLOCKS    8192u
-#define EXT2_TOTAL_INODES    1024u
+#define EXT2_MAX_BLOCKS_PER_GROUP (EXT2_BLOCK_SIZE * 8u)
+#define EXT2_DESC_SIZE       32u
+#define EXT2_DESCS_PER_BLOCK (EXT2_BLOCK_SIZE / EXT2_DESC_SIZE)
 #define EXT2_INODE_SIZE      128u
 #define EXT2_ROOT_INO        2u
 #define EXT2_FIRST_NONRES_INO 11u
 #define EXT2_SUPER_MAGIC     0xEF53u
 
-#define EXT2_BLOCK_GROUP_DESC_BLOCK 1u
-#define EXT2_BLOCK_BITMAP_BLOCK     2u
-#define EXT2_INODE_BITMAP_BLOCK     3u
-#define EXT2_INODE_TABLE_BLOCK      4u
-#define EXT2_INODE_TABLE_BLOCKS     32u
-#define EXT2_FIRST_DATA_BLOCK       36u
+#define SB_INODES           0u
+#define SB_BLOCKS           4u
+#define SB_FREE_BLOCKS      12u
+#define SB_FREE_INODES      16u
+#define SB_FIRST_DATA_BLOCK 20u
+#define SB_LOG_BLOCK_SIZE   24u
+#define SB_BLOCKS_PER_GROUP 32u
+#define SB_INODES_PER_GROUP 40u
+#define SB_MAGIC            56u
+#define SB_INODE_SIZE       88u
+#define SB_GROUP_NUMBER     90u
+#define SB_COMPAT           92u
+#define SB_INCOMPAT         96u
+#define SB_RO_COMPAT        100u
+#define SB_JOURNAL_INO      224u
+#define SB_JOURNAL_BACKUP   253u
+#define SB_JOURNAL_BLOCKS   268u
+#define SB_FIRST_META_BG    260u
+#define EXT2_SB_OFFSET      1024u
+
+#define COMPAT_HAS_JOURNAL  0x4u
+#define COMPAT_RESIZE_INODE 0x10u
+#define INCOMPAT_FILETYPE   0x2u
+#define INCOMPAT_RECOVER    0x4u
+#define INCOMPAT_META_BG    0x10u
+#define RO_COMPAT_SPARSE    0x1u
+#define RO_COMPAT_LARGE     0x2u
+
+/* Add space while less than this is free. No single change needs more. */
+#ifndef EXT2_GROW_BELOW
+#define EXT2_GROW_BELOW     4096u
+#endif
+/* A volume that cannot grow gets a journal if this much stays free. */
+#define EXT2_GROW_ROOM      4096u
 
 #define EXT2_PARTITION_ENTRY_INDEX  1u
 #define EXT2_PARTITION_TYPE         0x83u
@@ -120,14 +149,33 @@ static int file_read_to_sink(u32 ino,
                              const ext2_data_sink_t* sink);
 
 static int s_initialised = 0;
-static int s_bitmaps_loaded = 0;
 static unsigned int s_bitmap_write_defer_depth = 0;
-static int s_block_bitmap_dirty = 0;
-static int s_inode_bitmap_dirty = 0;
-/* Superblock and group totals trail the bitmaps until the next ext2_sync(). */
+static u32 s_next_alloc_block = 0;
+
+/* The volume's shape, from its superblock. */
+static u32 s_total_blocks = 0;
+static u32 s_total_inodes = 0;
+static u32 s_blocks_per_group = 0;
+static u32 s_inodes_per_group = 0;
+static u32 s_groups = 0;
+static u32 s_first_meta_bg = 0;   /* 0 unless later descriptors live in their groups */
+static u32 s_limit_blocks = 0;    /* how far the volume may grow */
+static u32 s_free_blocks = 0;
+static u32 s_free_inodes = 0;
 static int s_totals_dirty = 0;
-static int s_used_dirs_delta = 0;
-static u32 s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
+static int s_want_journal = 0;
+
+/* One group is loaded at a time: its descriptor and both bitmaps. */
+static struct {
+    int loaded;
+    u32 index;
+    u32 block_bitmap, inode_bitmap, inode_table;
+    u32 free_blocks, free_inodes, dirs;
+    int block_dirty, inode_dirty, desc_dirty;
+} s_group;
+static u32 s_table_group = 0xFFFFFFFFu;
+static u32 s_table_block = 0;
+
 static u32 s_ext2_lba = 0;
 static u32 s_ext2_sectors = 0;
 static u8* s_ramdisk = 0;
@@ -138,11 +186,12 @@ static block_device_t* s_block_dev = 0;
 /* This filesystem has fixed 4 KiB blocks. Keep the boot stick immutable,
  * even though it could be written, and give the guest the same writable session
  * it had with a boot ramdisk. WYSE_USB_PERSIST builds write to the stick. */
-static u8* s_session_pages[EXT2_TOTAL_BLOCKS];
+#define SESSION_BLOCKS 8192u
+static u8* s_session_pages[SESSION_BLOCKS];
 static int s_usb_session;
 static const u32* s_recovery_offsets;
 #define RECOVERY_GROUP_PAGES 8u
-#define RECOVERY_MAX_GROUPS (EXT2_TOTAL_BLOCKS / RECOVERY_GROUP_PAGES)
+#define RECOVERY_MAX_GROUPS (SESSION_BLOCKS / RECOVERY_GROUP_PAGES)
 static const unsigned short* s_recovery_slots;
 static u8* s_recovery_groups[RECOVERY_MAX_GROUPS];
 
@@ -195,13 +244,13 @@ static int read_session_block(u32 block, u8* page) {
 static int use_recovery_volume(void) {
     if (s_ramdisk_size < 12) return 0;
     const unsigned short* slots = 0;
-    u32 entries = EXT2_TOTAL_BLOCKS;
+    u32 entries = SESSION_BLOCKS;
     u32 offset_pos = 8;
     if (k_starts_with((const char*)s_ramdisk, "WYSEGRP1")) {
         entries = ((const u32*)s_ramdisk)[2];
         if (!entries || entries > RECOVERY_MAX_GROUPS) return 0;
         slots = (const unsigned short*)(s_ramdisk + 12);
-        offset_pos = 12 + EXT2_TOTAL_BLOCKS * sizeof(*slots);
+        offset_pos = 12 + SESSION_BLOCKS * sizeof(*slots);
     } else if (!k_starts_with((const char*)s_ramdisk, "WYSEEXT2")) {
         return 0;
     }
@@ -213,19 +262,19 @@ static int use_recovery_volume(void) {
         if (offsets[i+1] < offsets[i] || offsets[i+1] > s_ramdisk_size) return 0;
     }
     if (slots) {
-        for (u32 i = 0; i < EXT2_TOTAL_BLOCKS; i++) {
+        for (u32 i = 0; i < SESSION_BLOCKS; i++) {
             if (slots[i] != 0xFFFFu && slots[i] >= entries * RECOVERY_GROUP_PAGES) return 0;
         }
     }
     s_recovery_slots = slots;
     s_recovery_offsets = offsets;
     s_usb_session = 1;
-    s_ext2_sectors = EXT2_TOTAL_BLOCKS * EXT2_SECTORS_PER_BLOCK;
+    s_ext2_sectors = SESSION_BLOCKS * EXT2_SECTORS_PER_BLOCK;
     return 1;
 }
 
 static u8* session_page(u32 block, const u8* initial) {
-    if (block >= EXT2_TOTAL_BLOCKS) return 0;
+    if (block >= SESSION_BLOCKS) return 0;
     u8* page = s_session_pages[block];
     if (page) return page;
     u32 phys = pmm_alloc_frame();
@@ -251,6 +300,7 @@ static u8* s_block2 = 0;
 static u8* s_data_buf = 0;
 static u8* s_block_bitmap = 0;
 static u8* s_inode_bitmap = 0;
+static u8* s_meta = 0;          /* descriptors and superblock */
 
 static int ext2_alloc_load_buffer(void) {
     u32 frames;
@@ -302,9 +352,10 @@ static int ext2_alloc_scratch_buffers(void) {
     u32 data_phys;
     u32 block_bitmap_phys;
     u32 inode_bitmap_phys;
+    u32 meta_phys;
 
     if (s_sector && s_block && s_block2 && s_data_buf &&
-        s_block_bitmap && s_inode_bitmap) {
+        s_block_bitmap && s_inode_bitmap && s_meta) {
         return 1;
     }
 
@@ -314,8 +365,9 @@ static int ext2_alloc_scratch_buffers(void) {
     data_phys = pmm_alloc_contiguous_frames(EXT2_WRITE_CHUNK_SIZE / PMM_FRAME_SIZE);
     block_bitmap_phys = pmm_alloc_frame();
     inode_bitmap_phys = pmm_alloc_frame();
+    meta_phys = pmm_alloc_frame();
     if (!sector_phys || !block_phys || !block2_phys || !data_phys ||
-        !block_bitmap_phys || !inode_bitmap_phys) {
+        !block_bitmap_phys || !inode_bitmap_phys || !meta_phys) {
         if (sector_phys) pmm_free_frame(sector_phys);
         if (block_phys) pmm_free_frame(block_phys);
         if (block2_phys) pmm_free_frame(block2_phys);
@@ -325,6 +377,7 @@ static int ext2_alloc_scratch_buffers(void) {
         }
         if (block_bitmap_phys) pmm_free_frame(block_bitmap_phys);
         if (inode_bitmap_phys) pmm_free_frame(inode_bitmap_phys);
+        if (meta_phys) pmm_free_frame(meta_phys);
         return 0;
     }
 
@@ -340,6 +393,8 @@ static int ext2_alloc_scratch_buffers(void) {
     k_memset(s_data_buf, 0, EXT2_WRITE_CHUNK_SIZE);
     k_memset(s_block_bitmap, 0, PMM_FRAME_SIZE);
     k_memset(s_inode_bitmap, 0, PMM_FRAME_SIZE);
+    s_meta = (u8*)paging_phys_to_kernel_virt(meta_phys);
+    k_memset(s_meta, 0, PMM_FRAME_SIZE);
     return 1;
 }
 
@@ -363,9 +418,9 @@ static u32 abs_lba_for_block(u32 block) {
     return s_ext2_lba + block * EXT2_SECTORS_PER_BLOCK;
 }
 
-static int read_block(u32 block, u8* out) {
+static int device_read_block(u32 block, u8* out) {
 #ifdef WYSE_USB_SESSION
-    if (s_recovery_slots && block < EXT2_TOTAL_BLOCKS && !s_session_pages[block])
+    if (s_recovery_slots && block < SESSION_BLOCKS && !s_session_pages[block])
         return read_group_page(s_recovery_slots[block], out);
     if (s_usb_session) {
         u8* page = session_page(block, 0);
@@ -389,7 +444,7 @@ static int read_block(u32 block, u8* out) {
                       out);
 }
 
-static int write_block(u32 block, const u8* data) {
+static int device_write_block(u32 block, const u8* data) {
 #ifdef WYSE_USB_SESSION
     if (s_usb_session) {
         u8* page = session_page(block, data);
@@ -413,15 +468,15 @@ static int write_block(u32 block, const u8* data) {
                        data);
 }
 
-static int write_blocks(u32 first_block, u32 block_count, const u8* data) {
+static int device_write_blocks(u32 first_block, u32 block_count, const u8* data) {
     u32 sectors = block_count * EXT2_SECTORS_PER_BLOCK;
 
     if (block_count == 0u) return 1;
 #ifdef WYSE_USB_SESSION
     if (s_usb_session) {
-        if (first_block >= EXT2_TOTAL_BLOCKS || block_count > EXT2_TOTAL_BLOCKS - first_block) return 0;
+        if (first_block >= SESSION_BLOCKS || block_count > SESSION_BLOCKS - first_block) return 0;
         for (u32 i = 0; i < block_count; i++) {
-            if (!write_block(first_block + i, data + i * EXT2_BLOCK_SIZE)) return 0;
+            if (!device_write_block(first_block + i, data + i * EXT2_BLOCK_SIZE)) return 0;
         }
         return 1;
     }
@@ -442,34 +497,422 @@ static int write_blocks(u32 first_block, u32 block_count, const u8* data) {
                        data);
 }
 
-static int read_bitmaps(void) {
-    if (s_bitmaps_loaded) return 1;
+/*
+ * The journal is ext3's, so Linux can replay and repair the volume too.
+ *
+ * Changed metadata waits in memory until a commit. Data goes straight to its
+ * blocks, which no committed metadata points at yet. A commit copies the
+ * changed metadata to the journal and marks it complete. After a power cut the
+ * volume is as the last complete commit left it.
+ *
+ * The same blocks tend to change again, so they stay in memory and are written
+ * in place later, all together, which empties the journal. That happens at the
+ * latest when a commit has freed one of them. The journal could otherwise
+ * bring its old contents back over a file that uses the block by then.
+ */
+#define JOURNAL_MAGIC       0xC03B3998u
+#define JOURNAL_DESCRIPTOR  1u
+#define JOURNAL_COMMIT      2u
+#define JOURNAL_SUPER_V2    4u
+#define JOURNAL_REVOKE      5u
+#define JOURNAL_TAG_ESCAPED 1u
+#define JOURNAL_TAG_SAME_ID 2u
+#define JOURNAL_TAG_LAST    8u
+#define JOURNAL_CAN_REVOKE  1u
+#define JSB_BLOCK_SIZE      12u
+#define JSB_LENGTH          16u
+#define JSB_FIRST           20u
+#define JSB_SEQUENCE        24u
+#define JSB_START           28u
+#define JSB_INCOMPAT        40u
+#define JSB_USERS           64u
+#define JOURNAL_INO         8u
+#define JOURNAL_BLOCKS      1024u   /* the least Linux accepts */
+#define JOURNAL_MAX_LENGTH  32768u
+#define JOURNAL_BUFFERS     128u
+#define JOURNAL_MAX_AGE     5u    /* seconds */
 
-    return read_block(EXT2_BLOCK_BITMAP_BLOCK, s_block_bitmap) &&
-           read_block(EXT2_INODE_BITMAP_BLOCK, s_inode_bitmap) &&
-           (s_bitmaps_loaded = 1);
+#define JOURNAL_FREED_GROUPS 8u
+
+static struct {
+    int active;
+    int failed;          /* a commit is safe in the journal but not in place */
+    int in_use;          /* the volume says it needs recovery */
+    int must_empty;      /* a block in the journal was freed */
+    u32 length, first, head, sequence;
+    u32 used;            /* journal blocks that recovery would read */
+    u32 torn;            /* a commit block that may have been written */
+    u32 since;           /* when the oldest waiting change was made */
+    u32 count, dirty;
+    u32 map_frames;
+    u32* map;            /* volume block of each journal block */
+    u8* super;
+    u8* work;
+    struct {
+        u32 block;
+        u8* data;
+        u8 dirty;        /* changed since the last commit */
+        u8 logged;       /* in the journal but not in place */
+    } buf[JOURNAL_BUFFERS];
+    /* Blocks freed since the last commit still belong to the volume a power
+     * cut would bring back, so they must not be used again yet. */
+    u32 freed;
+    u32 freed_groups;
+    int freed_elsewhere; /* in more groups than fit here */
+    u32 freed_group[JOURNAL_FREED_GROUPS];
+    u8* freed_bits[JOURNAL_FREED_GROUPS];
+} s_journal;
+
+static u32 read_be32(const u8* buf, u32 off) {
+    return __builtin_bswap32(read_u32_le(buf, off));
 }
 
-static int write_block_bitmap(void) {
-    s_totals_dirty = 1;
-    if (s_bitmap_write_defer_depth != 0u) {
-        s_block_bitmap_dirty = 1;
-        return 1;
+static void write_be32(u8* buf, u32 off, u32 value) {
+    write_u32_le(buf, off, __builtin_bswap32(value));
+}
+
+static int device_flush(void) {
+    return !ext2_block_device() || block_flush(s_block_dev);
+}
+
+static int journal_find(u32 block) {
+    for (u32 i = 0; i < s_journal.count; i++) {
+        if (s_journal.buf[i].block == block) return (int)i;
     }
-    if (!write_block(EXT2_BLOCK_BITMAP_BLOCK, s_block_bitmap)) return 0;
-    s_block_bitmap_dirty = 0;
+    return -1;
+}
+
+static void journal_forget(u32 block) {
+    int i = journal_find(block);
+    u8* data;
+
+    if (i < 0) return;
+    if (s_journal.buf[i].dirty) s_journal.dirty--;
+    if (s_journal.buf[i].logged) s_journal.must_empty = 1;
+    data = s_journal.buf[i].data;
+    s_journal.count--;
+    s_journal.buf[i] = s_journal.buf[s_journal.count];
+    s_journal.buf[s_journal.count].data = data;
+}
+
+/* Returns 0 when there is no room. */
+static int journal_hold(u32 block, const u8* data) {
+    int i = journal_find(block);
+
+    if (i < 0) {
+        if (s_journal.count == JOURNAL_BUFFERS) return 0;
+        i = (int)s_journal.count;
+        if (!s_journal.buf[i].data) {
+            u32 phys = pmm_alloc_frame();
+            if (!phys) return 0;
+            s_journal.buf[i].data = (u8*)paging_phys_to_kernel_virt(phys);
+        }
+        s_journal.buf[i].block = block;
+        s_journal.buf[i].dirty = 0;
+        s_journal.buf[i].logged = 0;
+        s_journal.count++;
+    }
+    if (!s_journal.buf[i].dirty) {
+        if (!s_journal.dirty) s_journal.since = timer_get_seconds();
+        s_journal.buf[i].dirty = 1;
+        s_journal.dirty++;
+    }
+    k_memcpy(s_journal.buf[i].data, data, EXT2_BLOCK_SIZE);
     return 1;
 }
 
-static int write_inode_bitmap(void) {
-    s_totals_dirty = 1;
-    if (s_bitmap_write_defer_depth != 0u) {
-        s_inode_bitmap_dirty = 1;
-        return 1;
+static const u8* freed_in_group(u32 group) {
+    for (u32 i = 0; i < s_journal.freed_groups; i++) {
+        if (s_journal.freed_group[i] == group) return s_journal.freed_bits[i];
     }
-    if (!write_block(EXT2_INODE_BITMAP_BLOCK, s_inode_bitmap)) return 0;
-    s_inode_bitmap_dirty = 0;
+    return 0;
+}
+
+static void journal_note_freed(u32 group, u32 bit) {
+    u32 i = 0;
+
+    s_journal.freed++;
+    while (i < s_journal.freed_groups && s_journal.freed_group[i] != group) i++;
+    if (i == s_journal.freed_groups) {
+        if (i < JOURNAL_FREED_GROUPS && !s_journal.freed_bits[i]) {
+            u32 phys = pmm_alloc_frame();
+            if (phys) s_journal.freed_bits[i] = (u8*)paging_phys_to_kernel_virt(phys);
+        }
+        if (i == JOURNAL_FREED_GROUPS || !s_journal.freed_bits[i]) {
+            s_journal.freed_elsewhere = 1;
+            return;
+        }
+        k_memset(s_journal.freed_bits[i], 0, EXT2_BLOCK_SIZE);
+        s_journal.freed_group[i] = group;
+        s_journal.freed_groups++;
+    }
+    bit_set(s_journal.freed_bits[i], bit);
+}
+
+static u32 journal_next(u32 pos) {
+    return pos + 1u < s_journal.length ? pos + 1u : s_journal.first;
+}
+
+static void journal_header(u8* buf, u32 type) {
+    k_memset(buf, 0, EXT2_BLOCK_SIZE);
+    write_be32(buf, 0, JOURNAL_MAGIC);
+    write_be32(buf, 4u, type);
+    write_be32(buf, 8u, s_journal.sequence);
+}
+
+/* start 0 marks the journal empty. */
+static int journal_write_super(u32 start) {
+    write_be32(s_journal.super, JSB_SEQUENCE, s_journal.sequence);
+    write_be32(s_journal.super, JSB_START, start);
+    return device_write_block(s_journal.map[0], s_journal.super);
+}
+
+static int write_recover_flag(int on) {
+    int i = journal_find(0);
+    u32 flags;
+
+    if (!device_read_block(0, s_journal.work)) return 0;
+    flags = read_u32_le(s_journal.work, EXT2_SB_OFFSET + SB_INCOMPAT) & ~INCOMPAT_RECOVER;
+    if (on) flags |= INCOMPAT_RECOVER;
+    write_u32_le(s_journal.work, EXT2_SB_OFFSET + SB_INCOMPAT, flags);
+    if (i >= 0) write_u32_le(s_journal.buf[i].data, EXT2_SB_OFFSET + SB_INCOMPAT, flags);
+    return device_write_block(0, s_journal.work);
+}
+
+static int journal_write_commit(void) {
+    u32 pos = s_journal.head;
+    u32 off = 12u;
+    u32 left = s_journal.dirty;
+
+    if (!s_journal.in_use) {
+        if (!write_recover_flag(1) || !device_flush() ||
+            !journal_write_super(s_journal.head) || !device_flush()) return 0;
+        s_journal.in_use = 1;
+    }
+    if (s_journal.torn) {
+        k_memset(s_journal.work, 0, EXT2_BLOCK_SIZE);
+        if (!device_write_block(s_journal.map[s_journal.torn], s_journal.work) ||
+            !device_flush()) return 0;
+        s_journal.torn = 0;
+    }
+
+    journal_header(s_journal.work, JOURNAL_DESCRIPTOR);
+    for (u32 i = 0; i < s_journal.count; i++) {
+        u32 flags = off == 12u ? 0u : JOURNAL_TAG_SAME_ID;
+        if (!s_journal.buf[i].dirty) continue;
+        if (!--left) flags |= JOURNAL_TAG_LAST;
+        if (read_be32(s_journal.buf[i].data, 0) == JOURNAL_MAGIC) flags |= JOURNAL_TAG_ESCAPED;
+        write_be32(s_journal.work, off, s_journal.buf[i].block);
+        write_be32(s_journal.work, off + 4u, flags);
+        off += off == 12u ? 24u : 8u;
+    }
+    if (!device_write_block(s_journal.map[pos], s_journal.work)) return 0;
+    pos = journal_next(pos);
+
+    for (u32 i = 0; i < s_journal.count; i++) {
+        const u8* data = s_journal.buf[i].data;
+        if (!s_journal.buf[i].dirty) continue;
+        if (read_be32(data, 0) == JOURNAL_MAGIC) {
+            k_memcpy(s_journal.work, data, EXT2_BLOCK_SIZE);
+            write_be32(s_journal.work, 0, 0);
+            data = s_journal.work;
+        }
+        if (!device_write_block(s_journal.map[pos], data)) return 0;
+        pos = journal_next(pos);
+    }
+    /* This also settles the file data the metadata is about to point at. */
+    if (!device_flush()) return 0;
+    journal_header(s_journal.work, JOURNAL_COMMIT);
+    if (!device_write_block(s_journal.map[pos], s_journal.work) || !device_flush()) {
+        /* It may have arrived all the same. Clear it before trying again. */
+        s_journal.torn = pos;
+        return 0;
+    }
+    s_journal.head = journal_next(pos);
+    s_journal.used += s_journal.dirty + 2u;
+    s_journal.sequence++;
     return 1;
+}
+
+/* Write everything in place, right after a commit. */
+static int journal_empty(void) {
+    for (u32 attempt = 0; attempt < 3u; attempt++) {
+        u32 i = 0;
+        while (i < s_journal.count &&
+               device_write_block(s_journal.buf[i].block, s_journal.buf[i].data)) i++;
+        if (i == s_journal.count && device_flush() && journal_write_super(s_journal.head)) {
+            s_journal.count = 0;
+            s_journal.used = 0;
+            s_journal.must_empty = 0;
+            return 1;
+        }
+    }
+    s_journal.failed = 1;
+    terminal_puts("ext2: write error, no more changes until restart\n");
+    return 0;
+}
+
+/* Uses none of the scratch buffers, so it may run in the middle of a change. */
+static int journal_commit(int empty) {
+    if (s_journal.failed) return 0;
+    if (s_journal.dirty) {
+        if (!journal_write_commit()) return 0;
+        for (u32 i = 0; i < s_journal.count; i++) {
+            if (!s_journal.buf[i].dirty) continue;
+            s_journal.buf[i].dirty = 0;
+            s_journal.buf[i].logged = 1;
+        }
+        s_journal.dirty = 0;
+        s_journal.freed = 0;
+        s_journal.freed_groups = 0;
+        s_journal.freed_elsewhere = 0;
+    } else if (!device_flush()) {
+        return 0;
+    }
+    if (s_journal.used && (empty || s_journal.must_empty ||
+                           s_journal.used > (s_journal.length - s_journal.first) / 2u)) {
+        /* The commit counts even if this fails. Recovery finishes it. */
+        (void)journal_empty();
+    }
+    return 1;
+}
+
+static int read_block(u32 block, u8* out) {
+    int i = s_journal.count ? journal_find(block) : -1;
+    if (i < 0) return device_read_block(block, out);
+    k_memcpy(out, s_journal.buf[i].data, EXT2_BLOCK_SIZE);
+    return 1;
+}
+
+/* Metadata. */
+static int write_block(u32 block, const u8* data) {
+    if (!s_journal.active) return device_write_block(block, data);
+    if (s_journal.failed) return 0;
+    if (journal_hold(block, data)) return 1;
+    return s_journal.dirty && journal_commit(1) && !s_journal.failed &&
+           journal_hold(block, data);
+}
+
+/* File data. */
+static int write_blocks(u32 first_block, u32 block_count, const u8* data) {
+    u32 done = 0;
+
+    if (s_journal.failed) return 0;
+    for (u32 i = 0; s_journal.count && i < block_count; i++) {
+        int at = journal_find(first_block + i);
+        if (at < 0) continue;
+        if (!s_journal.buf[at].logged) {
+            journal_forget(first_block + i);
+            continue;
+        }
+        /* Recovery would write over it, so this has to go the same way. */
+        if ((i > done && !device_write_blocks(first_block + done, i - done,
+                                              data + done * EXT2_BLOCK_SIZE)) ||
+            !write_block(first_block + i, data + i * EXT2_BLOCK_SIZE)) return 0;
+        done = i + 1u;
+    }
+    return done == block_count ||
+           device_write_blocks(first_block + done, block_count - done,
+                               data + done * EXT2_BLOCK_SIZE);
+}
+
+/* Groups 0, 1 and the powers of 3, 5 and 7 hold a spare superblock. */
+static int group_has_super(u32 group) {
+    static const u32 bases[] = { 3u, 5u, 7u };
+    if (group <= 1u) return 1;
+    for (u32 i = 0; i < 3u; i++) {
+        u32 power = bases[i];
+        while (power < group) power *= bases[i];
+        if (power == group) return 1;
+    }
+    return 0;
+}
+
+static u32 group_size(u32 group) {
+    u32 left = s_total_blocks - group * s_blocks_per_group;
+    return left < s_blocks_per_group ? left : s_blocks_per_group;
+}
+
+/* Descriptors follow the superblock. Past the first block of them, each run
+ * of 128 groups starts with its own. */
+static u32 group_desc_block(u32 group) {
+    u32 meta = group / EXT2_DESCS_PER_BLOCK;
+    u32 first = meta * EXT2_DESCS_PER_BLOCK;
+    if (!s_first_meta_bg || meta < s_first_meta_bg) return 1u + meta;
+    return first * s_blocks_per_group + (group_has_super(first) ? 1u : 0u);
+}
+
+static int flush_group(void) {
+    if (!s_group.loaded) return 1;
+    if (s_group.block_dirty) {
+        if (!write_block(s_group.block_bitmap, s_block_bitmap)) return 0;
+        s_group.block_dirty = 0;
+        s_group.desc_dirty = 1;
+    }
+    if (s_group.inode_dirty) {
+        if (!write_block(s_group.inode_bitmap, s_inode_bitmap)) return 0;
+        s_group.inode_dirty = 0;
+        s_group.desc_dirty = 1;
+    }
+    if (s_group.desc_dirty) {
+        u32 block = group_desc_block(s_group.index);
+        u32 off = (s_group.index % EXT2_DESCS_PER_BLOCK) * EXT2_DESC_SIZE;
+        if (!read_block(block, s_meta)) return 0;
+        write_u16_le(s_meta, off + 12u, (u16)s_group.free_blocks);
+        write_u16_le(s_meta, off + 14u, (u16)s_group.free_inodes);
+        write_u16_le(s_meta, off + 16u, (u16)s_group.dirs);
+        if (!write_block(block, s_meta)) return 0;
+        s_group.desc_dirty = 0;
+        s_totals_dirty = 1;
+    }
+    return 1;
+}
+
+static u32 count_clear_bits(const u8* bits, u32 count) {
+    u32 clear = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!bit_test(bits, i)) clear++;
+    }
+    return clear;
+}
+
+static int load_group(u32 group) {
+    u32 off = (group % EXT2_DESCS_PER_BLOCK) * EXT2_DESC_SIZE;
+
+    if (s_group.loaded && s_group.index == group) return 1;
+    if (group >= s_groups || !flush_group()) return 0;
+    s_group.loaded = 0;
+    if (!read_block(group_desc_block(group), s_meta)) return 0;
+    s_group.index = group;
+    s_group.block_bitmap = read_u32_le(s_meta, off);
+    s_group.inode_bitmap = read_u32_le(s_meta, off + 4u);
+    s_group.inode_table = read_u32_le(s_meta, off + 8u);
+    s_group.dirs = read_u16_le(s_meta, off + 16u);
+    if (!s_group.block_bitmap || s_group.block_bitmap >= s_total_blocks ||
+        !s_group.inode_bitmap || s_group.inode_bitmap >= s_total_blocks ||
+        !read_block(s_group.block_bitmap, s_block_bitmap) ||
+        !read_block(s_group.inode_bitmap, s_inode_bitmap)) return 0;
+    /* The bitmaps decide. Without a journal the counts can be behind. */
+    s_group.free_blocks = count_clear_bits(s_block_bitmap, group_size(group));
+    s_group.free_inodes = count_clear_bits(s_inode_bitmap, s_inodes_per_group);
+    s_free_blocks += s_group.free_blocks - read_u16_le(s_meta, off + 12u);
+    s_free_inodes += s_group.free_inodes - read_u16_le(s_meta, off + 14u);
+    s_group.loaded = 1;
+    return 1;
+}
+
+/* Free blocks (0) or inodes (1) of a group, without loading its bitmaps. */
+static u32 group_free(u32 group, int inodes) {
+    u32 off = (group % EXT2_DESCS_PER_BLOCK) * EXT2_DESC_SIZE;
+    if (s_group.loaded && s_group.index == group) {
+        return inodes ? s_group.free_inodes : s_group.free_blocks;
+    }
+    if (!read_block(group_desc_block(group), s_meta)) return 0;
+    return read_u16_le(s_meta, off + (inodes ? 14u : 12u));
+}
+
+static int group_changed(void) {
+    return s_bitmap_write_defer_depth != 0u || flush_group();
 }
 
 static void bitmap_write_defer_begin(void) {
@@ -478,33 +921,60 @@ static void bitmap_write_defer_begin(void) {
 
 static int bitmap_write_defer_end(void) {
     if (s_bitmap_write_defer_depth == 0u) return 1;
-
     s_bitmap_write_defer_depth--;
-    if (s_bitmap_write_defer_depth != 0u) return 1;
+    return group_changed();
+}
 
-    if (s_block_bitmap_dirty &&
-        !write_block(EXT2_BLOCK_BITMAP_BLOCK, s_block_bitmap)) {
-        return 0;
-    }
-    s_block_bitmap_dirty = 0;
+/* Block and offset of an inode, or 0. */
+static u32 inode_location(u32 ino, u32* out_off) {
+    u32 group = (ino - 1u) / s_inodes_per_group;
+    u32 byte_off = ((ino - 1u) % s_inodes_per_group) * EXT2_INODE_SIZE;
 
-    if (s_inode_bitmap_dirty &&
-        !write_block(EXT2_INODE_BITMAP_BLOCK, s_inode_bitmap)) {
-        return 0;
+    if (group != s_table_group) {
+        u32 off = (group % EXT2_DESCS_PER_BLOCK) * EXT2_DESC_SIZE;
+        if (!read_block(group_desc_block(group), s_meta)) return 0;
+        s_table_block = read_u32_le(s_meta, off + 8u);
+        s_table_group = group;
+        if (!s_table_block || s_table_block >= s_total_blocks) {
+            s_table_group = 0xFFFFFFFFu;
+            return 0;
+        }
     }
-    s_inode_bitmap_dirty = 0;
+    *out_off = byte_off % EXT2_BLOCK_SIZE;
+    return s_table_block + byte_off / EXT2_BLOCK_SIZE;
+}
+
+static int count_directory(u32 ino, int delta) {
+    if (!load_group((ino - 1u) / s_inodes_per_group)) return 0;
+    s_group.dirs += (u32)delta;
+    s_group.desc_dirty = 1;
+    return group_changed();
+}
+
+static int write_totals(void) {
+    if (!s_totals_dirty) return 1;
+    if (!read_block(0, s_meta)) return 0;
+    write_u32_le(s_meta, EXT2_SB_OFFSET + SB_INODES, s_total_inodes);
+    write_u32_le(s_meta, EXT2_SB_OFFSET + SB_BLOCKS, s_total_blocks);
+    write_u32_le(s_meta, EXT2_SB_OFFSET + SB_FREE_BLOCKS, s_free_blocks);
+    write_u32_le(s_meta, EXT2_SB_OFFSET + SB_FREE_INODES, s_free_inodes);
+    if (s_first_meta_bg) {
+        write_u32_le(s_meta, EXT2_SB_OFFSET + SB_FIRST_META_BG, s_first_meta_bg);
+        write_u32_le(s_meta, EXT2_SB_OFFSET + SB_INCOMPAT,
+                     read_u32_le(s_meta, EXT2_SB_OFFSET + SB_INCOMPAT) | INCOMPAT_META_BG);
+    }
+    if (!write_block(0, s_meta)) return 0;
+    s_totals_dirty = 0;
     return 1;
 }
 
 static int read_inode(u32 ino, ext2_inode_t* out) {
-    if (!out || ino == 0 || ino > EXT2_TOTAL_INODES) return 0;
+    if (!out || ino == 0 || ino > s_total_inodes) return 0;
 
-    u32 index = ino - 1u;
-    u32 byte_off = index * EXT2_INODE_SIZE;
-    u32 block = EXT2_INODE_TABLE_BLOCK + byte_off / EXT2_BLOCK_SIZE;
-    u32 off = byte_off % EXT2_BLOCK_SIZE;
+    u32 off = 0;
+    u32 block = inode_location(ino, &off);
 
-    if (!read_block(block, s_block)) return 0;
+    if (!block || !read_block(block, s_block)) return 0;
     out->mode = read_u16_le(s_block, off + INODE_MODE);
     out->uid = read_u16_le(s_block, off + INODE_UID);
     out->size = read_u32_le(s_block, off + INODE_SIZE);
@@ -521,14 +991,12 @@ static int read_inode(u32 ino, ext2_inode_t* out) {
 }
 
 static int write_inode(u32 ino, const ext2_inode_t* in) {
-    if (!in || ino == 0 || ino > EXT2_TOTAL_INODES) return 0;
+    if (!in || ino == 0 || ino > s_total_inodes) return 0;
 
-    u32 index = ino - 1u;
-    u32 byte_off = index * EXT2_INODE_SIZE;
-    u32 block = EXT2_INODE_TABLE_BLOCK + byte_off / EXT2_BLOCK_SIZE;
-    u32 off = byte_off % EXT2_BLOCK_SIZE;
+    u32 off = 0;
+    u32 block = inode_location(ino, &off);
 
-    if (!read_block(block, s_block)) return 0;
+    if (!block || !read_block(block, s_block)) return 0;
     write_u16_le(s_block, off + INODE_MODE, in->mode);
     write_u16_le(s_block, off + INODE_UID, in->uid);
     write_u32_le(s_block, off + INODE_SIZE, in->size);
@@ -581,54 +1049,72 @@ static u32 ext2_now(void) {
     return timer_get_realtime_seconds();
 }
 
-static int alloc_block_with_zero(u32* out_block, int zero_block) {
-    if (!out_block || !read_bitmaps()) return 0;
+static int alloc_block_run(u32 count, u32* out_first) {
+    u32 start;
+    u32 from;
 
-    if (s_next_alloc_block < EXT2_FIRST_DATA_BLOCK ||
-        s_next_alloc_block >= EXT2_TOTAL_BLOCKS) {
-        s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
-    }
+    if (!out_first || count == 0u || !s_groups) return 0;
+    if (s_next_alloc_block >= s_total_blocks) s_next_alloc_block = 0;
+    start = s_next_alloc_block / s_blocks_per_group;
+    from = s_next_alloc_block % s_blocks_per_group;
 
-    for (u32 pass = 0; pass < 2u; pass++) {
-        u32 begin = pass == 0u ? s_next_alloc_block : EXT2_FIRST_DATA_BLOCK;
-        u32 end = pass == 0u ? EXT2_TOTAL_BLOCKS : s_next_alloc_block;
+    /* Look at the first group twice: from the hint on, then before it. */
+    for (u32 i = 0; i <= s_groups; i++) {
+        u32 group = (start + i) % s_groups;
+        u32 bit = i == 0u ? from : 0u;
+        u32 end = i == s_groups ? from : group_size(group);
+        u32 run = 0;
 
-        for (u32 block = begin; block < end; block++) {
-            if (bit_test(s_block_bitmap, block)) continue;
+        const u8* freed = freed_in_group(group);
 
-            bit_set(s_block_bitmap, block);
-            if (!write_block_bitmap()) return 0;
-            if (zero_block) {
-                k_memset(s_block, 0, EXT2_BLOCK_SIZE);
-                if (!write_block(block, s_block)) return 0;
+        if (!freed && s_journal.freed_elsewhere) continue;
+        if (group_free(group, 0) < count) continue;
+        if (!load_group(group)) return 0;
+        for (; bit < end; bit++) {
+            if (bit_test(s_block_bitmap, bit) || (freed && bit_test(freed, bit))) {
+                run = 0;
+                continue;
             }
-            s_next_alloc_block = block + 1u;
-            if (s_next_alloc_block >= EXT2_TOTAL_BLOCKS) {
-                s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
-            }
-            *out_block = block;
+            if (++run < count) continue;
+            bit = bit + 1u - count;
+            for (u32 n = 0; n < count; n++) bit_set(s_block_bitmap, bit + n);
+            s_group.free_blocks -= count;
+            s_free_blocks -= count;
+            s_group.block_dirty = 1;
+            if (!group_changed()) return 0;
+            *out_first = group * s_blocks_per_group + bit;
+            s_next_alloc_block = *out_first + count;
             return 1;
         }
     }
     return 0;
 }
 
-static int alloc_block(u32* out_block) {
-    return alloc_block_with_zero(out_block, 1);
+static int alloc_block_uninit(u32* out_block) {
+    return alloc_block_run(1u, out_block);
 }
 
-static int alloc_block_uninit(u32* out_block) {
-    return alloc_block_with_zero(out_block, 0);
+static int alloc_block(u32* out_block) {
+    if (!alloc_block_uninit(out_block)) return 0;
+    k_memset(s_block, 0, EXT2_BLOCK_SIZE);
+    return write_block(*out_block, s_block);
 }
 
 static int alloc_inode(u32* out_ino) {
-    if (!out_ino || !read_bitmaps()) return 0;
+    if (!out_ino) return 0;
 
-    for (u32 ino = EXT2_FIRST_NONRES_INO; ino <= EXT2_TOTAL_INODES; ino++) {
-        if (!bit_test(s_inode_bitmap, ino - 1u)) {
-            bit_set(s_inode_bitmap, ino - 1u);
-            if (!write_inode_bitmap()) return 0;
-            *out_ino = ino;
+    for (u32 group = 0; group < s_groups; group++) {
+        u32 first = group ? 0u : EXT2_FIRST_NONRES_INO - 1u;
+        if (!group_free(group, 1)) continue;
+        if (!load_group(group)) return 0;
+        for (u32 bit = first; bit < s_inodes_per_group; bit++) {
+            if (bit_test(s_inode_bitmap, bit)) continue;
+            bit_set(s_inode_bitmap, bit);
+            s_group.free_inodes--;
+            s_free_inodes--;
+            s_group.inode_dirty = 1;
+            if (!group_changed()) return 0;
+            *out_ino = group * s_inodes_per_group + bit + 1u;
             return 1;
         }
     }
@@ -636,58 +1122,32 @@ static int alloc_inode(u32* out_ino) {
 }
 
 static int free_block(u32 block) {
-    if (block == 0 || block >= EXT2_TOTAL_BLOCKS) return 1;
-    if (!read_bitmaps()) return 0;
-    bit_clear(s_block_bitmap, block);
+    u32 bit = block % s_blocks_per_group;
+    if (block == 0 || block >= s_total_blocks) return 1;
+    if (!load_group(block / s_blocks_per_group)) return 0;
+    if (!bit_test(s_block_bitmap, bit)) return 1;
+    bit_clear(s_block_bitmap, bit);
+    s_group.free_blocks++;
+    s_free_blocks++;
+    s_group.block_dirty = 1;
+    if (s_journal.active) {
+        journal_note_freed(s_group.index, bit);
+        journal_forget(block);
+    }
     if (block < s_next_alloc_block) s_next_alloc_block = block;
-    return write_block_bitmap();
+    return group_changed();
 }
 
 static int free_inode(u32 ino) {
-    if (ino == 0 || ino > EXT2_TOTAL_INODES) return 1;
-    if (!read_bitmaps()) return 0;
-    bit_clear(s_inode_bitmap, ino - 1u);
-    return write_inode_bitmap();
-}
-
-static int alloc_block_run(u32 count, u32* out_first) {
-    u32 run_first = 0;
-    u32 run_count = 0;
-
-    if (!out_first || count == 0u || !read_bitmaps()) return 0;
-    if (s_next_alloc_block < EXT2_FIRST_DATA_BLOCK ||
-        s_next_alloc_block >= EXT2_TOTAL_BLOCKS) {
-        s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
-    }
-
-    for (u32 pass = 0; pass < 2u; pass++) {
-        u32 begin = pass == 0u ? s_next_alloc_block : EXT2_FIRST_DATA_BLOCK;
-        u32 end = pass == 0u ? EXT2_TOTAL_BLOCKS : s_next_alloc_block;
-
-        run_first = 0;
-        run_count = 0;
-        for (u32 block = begin; block < end; block++) {
-            if (!bit_test(s_block_bitmap, block)) {
-                if (run_count == 0u) run_first = block;
-                run_count++;
-                if (run_count == count) {
-                    for (u32 i = 0; i < count; i++) {
-                        bit_set(s_block_bitmap, run_first + i);
-                    }
-                    if (!write_block_bitmap()) return 0;
-                    s_next_alloc_block = run_first + count;
-                    if (s_next_alloc_block >= EXT2_TOTAL_BLOCKS) {
-                        s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
-                    }
-                    *out_first = run_first;
-                    return 1;
-                }
-            } else {
-                run_count = 0;
-            }
-        }
-    }
-    return 0;
+    u32 bit = (ino - 1u) % s_inodes_per_group;
+    if (ino == 0 || ino > s_total_inodes) return 1;
+    if (!load_group((ino - 1u) / s_inodes_per_group)) return 0;
+    if (!bit_test(s_inode_bitmap, bit)) return 1;
+    bit_clear(s_inode_bitmap, bit);
+    s_group.free_inodes++;
+    s_free_inodes++;
+    s_group.inode_dirty = 1;
+    return group_changed();
 }
 
 /* Take the longest run up to *count, so fragmented free space stays usable. */
@@ -1517,20 +1977,22 @@ static int write_file_range(u32 ino,
             continue;
         }
 
-        if (!inode_get_data_block(inode, logical, 1, &block)) {
+        if (!inode_get_data_block(inode, logical, 0, &block)) {
             ok = 0;
             break;
         }
-        if (chunk != EXT2_BLOCK_SIZE) {
-            if (!read_block(block, s_block)) {
-                ok = 0;
-                break;
-            }
+        if (block) {
+            ok = read_block(block, s_block);
         } else {
+            ok = inode_get_data_block_ex(inode, logical, 1, 0, &block) && block;
             k_memset(s_block, 0, EXT2_BLOCK_SIZE);
         }
+        if (!ok) break;
         k_memcpy(s_block + block_off, data + done, chunk);
-        if (!write_block(block, s_block)) {
+        /* A waiting change means the file was cut short in this block, whose
+         * old end must last until the commit. */
+        if (!(journal_find(block) >= 0 ? write_block(block, s_block)
+                                       : write_blocks(block, 1u, s_block))) {
             ok = 0;
             break;
         }
@@ -1753,6 +2215,9 @@ static int write_file_from_source(u32 ino,
     if (size > EXT2_MAX_WRITE_FILE_BYTES) return 0;
     if (!truncate_file(ino, inode)) return 0;
     if (size == 0) return 1;
+    /* The old blocks only become free with a commit. */
+    if (s_journal.freed &&
+        s_free_blocks < s_journal.freed + size / EXT2_BLOCK_SIZE + 64u && !ext2_sync()) return 0;
     if (!source || !source->read) return 0;
 
     u32 offset = 0;
@@ -1876,47 +2341,18 @@ void ext2_wait_idle(void) {
     }
 }
 
-static u32 count_clear_bits(const u8* bits, u32 count) {
-    u32 clear = 0;
-    for (u32 i = 0; i < count; i++) {
-        if (!bit_test(bits, i)) clear++;
-    }
-    return clear;
-}
-
-static int write_totals(void) {
-    u32 free_blocks;
-    u32 free_inodes;
-
-    if (!read_bitmaps()) return 0;
-    free_blocks = count_clear_bits(s_block_bitmap, EXT2_TOTAL_BLOCKS);
-    free_inodes = count_clear_bits(s_inode_bitmap, EXT2_TOTAL_INODES);
-
-    if (!read_block(0, s_block)) return 0;
-    write_u32_le(s_block, 1024u + 12u, free_blocks);
-    write_u32_le(s_block, 1024u + 16u, free_inodes);
-    if (!write_block(0, s_block)) return 0;
-
-    if (!read_block(EXT2_BLOCK_GROUP_DESC_BLOCK, s_block)) return 0;
-    write_u16_le(s_block, 12u, (u16)free_blocks);
-    write_u16_le(s_block, 14u, (u16)free_inodes);
-    write_u16_le(s_block, 16u, (u16)(read_u16_le(s_block, 16u) + s_used_dirs_delta));
-    if (!write_block(EXT2_BLOCK_GROUP_DESC_BLOCK, s_block)) return 0;
-    s_used_dirs_delta = 0;
-    s_totals_dirty = 0;
-    return 1;
-}
-
-/* Writes already reached the device. Settle the totals and its own cache. */
 int ext2_sync(void) {
     if (!s_initialised) return 0;
     if (!ext2_block_device() || ext2_is_read_only()) return 1;
-    if (s_totals_dirty && !write_totals()) return 0;
-    return block_flush(s_block_dev);
+    if (!flush_group()) return 0;
+    if (s_journal.active) return journal_commit(0);
+    return write_totals() && block_flush(s_block_dev);
 }
 
-static int ext2_read_only(void) {
-    return ext2_is_read_only();
+/* Has a change waited long enough to be written? */
+int ext2_sync_due(void) {
+    return s_journal.active && s_journal.dirty && !s_journal.failed &&
+           timer_get_seconds() - s_journal.since >= JOURNAL_MAX_AGE;
 }
 
 void ext2_use_boot_ramdisk(int enable) {
@@ -1928,11 +2364,412 @@ void ext2_use_block_device(block_device_t* dev) {
     s_use_boot_ramdisk = 0;
 }
 
+/* The superblock's free counts may trail behind the groups, as on Linux. They
+ * are written when the volume is closed or changes size. */
+static int sync_with_totals(void) {
+    return write_totals() && ext2_sync();
+}
+
+/* Find the journal's blocks and check its superblock. */
+static int journal_load(void) {
+    ext2_inode_t inode;
+    u32 blocks;
+    u32 frames;
+
+    if (!read_inode(read_u32_le(s_block, EXT2_SB_OFFSET + SB_JOURNAL_INO), &inode) ||
+        !inode_is_file(&inode)) return 0;
+    blocks = inode.size / EXT2_BLOCK_SIZE;
+    if (blocks < JOURNAL_BUFFERS * 2u + 8u || blocks > JOURNAL_MAX_LENGTH) return 0;
+    if (!s_journal.super) {
+        u32 phys = pmm_alloc_contiguous_frames(2u);
+        if (!phys) return 0;
+        s_journal.super = (u8*)paging_phys_to_kernel_virt(phys);
+        s_journal.work = s_journal.super + EXT2_BLOCK_SIZE;
+    }
+    frames = (blocks * 4u + PMM_FRAME_SIZE - 1u) / PMM_FRAME_SIZE;
+    if (frames > s_journal.map_frames) {
+        u32 phys = pmm_alloc_contiguous_frames(frames);
+        if (!phys) return 0;
+        if (s_journal.map) {
+            pmm_free_contiguous_frames(paging_kernel_virt_to_phys(s_journal.map),
+                                       s_journal.map_frames);
+        }
+        s_journal.map = (u32*)paging_phys_to_kernel_virt(phys);
+        s_journal.map_frames = frames;
+    }
+    for (u32 i = 0; i < blocks; i++) {
+        if (!inode_get_data_block(&inode, i, 0, &s_journal.map[i]) ||
+            !s_journal.map[i] || s_journal.map[i] >= s_total_blocks) return 0;
+    }
+    if (!read_block(s_journal.map[0], s_journal.super) ||
+        read_be32(s_journal.super, 0) != JOURNAL_MAGIC ||
+        read_be32(s_journal.super, 4u) != JOURNAL_SUPER_V2 ||
+        read_be32(s_journal.super, JSB_BLOCK_SIZE) != EXT2_BLOCK_SIZE ||
+        (read_be32(s_journal.super, JSB_INCOMPAT) & ~JOURNAL_CAN_REVOKE)) return 0;
+    s_journal.length = read_be32(s_journal.super, JSB_LENGTH);
+    s_journal.first = read_be32(s_journal.super, JSB_FIRST);
+    s_journal.sequence = read_be32(s_journal.super, JSB_SEQUENCE);
+    return s_journal.first && s_journal.first < s_journal.length &&
+           s_journal.length <= blocks &&
+           s_journal.length - s_journal.first >= JOURNAL_BUFFERS * 2u + 4u;
+}
+
+/* Without apply, only find the number after the last complete commit. */
+static int journal_scan(u32 start, u32* end, int apply) {
+    u32 pos = start;
+    u32 seen = 0;
+    int read_only = ext2_is_read_only();
+
+    s_journal.sequence = read_be32(s_journal.super, JSB_SEQUENCE);
+    if (!apply) *end = s_journal.sequence;
+    while (seen < s_journal.length && (!apply || s_journal.sequence != *end)) {
+        u32 type;
+        if (!device_read_block(s_journal.map[pos], s_journal.work)) return 0;
+        if (read_be32(s_journal.work, 0) != JOURNAL_MAGIC ||
+            read_be32(s_journal.work, 8u) != s_journal.sequence) break;
+        type = read_be32(s_journal.work, 4u);
+        pos = journal_next(pos);
+        seen++;
+        if (type == JOURNAL_COMMIT) {
+            s_journal.sequence++;
+            if (!apply) *end = s_journal.sequence;
+            continue;
+        }
+        /* Only Linux writes the others. It has to replay them itself. */
+        if (type != JOURNAL_DESCRIPTOR) return 0;
+        for (u32 off = 12u; off + 8u <= EXT2_BLOCK_SIZE;) {
+            u32 block = read_be32(s_journal.work, off);
+            u32 flags = read_be32(s_journal.work, off + 4u);
+            if (apply) {
+                if (block >= s_ext2_sectors / EXT2_SECTORS_PER_BLOCK ||
+                    !device_read_block(s_journal.map[pos], s_data_buf)) return 0;
+                if (flags & JOURNAL_TAG_ESCAPED) write_be32(s_data_buf, 0, JOURNAL_MAGIC);
+                if (!(read_only ? journal_hold(block, s_data_buf)
+                                : device_write_block(block, s_data_buf))) return 0;
+            }
+            pos = journal_next(pos);
+            seen++;
+            if (flags & JOURNAL_TAG_LAST) break;
+            off += flags & JOURNAL_TAG_SAME_ID ? 8u : 24u;
+        }
+    }
+    s_journal.sequence = *end;
+    return 1;
+}
+
+static int journal_mark_clean(void) {
+    if (!journal_write_super(0) || !device_flush() ||
+        !write_recover_flag(0) || !device_flush()) return 0;
+    s_journal.in_use = 0;
+    return 1;
+}
+
+/* s_block holds the superblock. */
+static int journal_open(int* replayed) {
+    u32 start;
+    u32 end = 0;
+    int recover = (read_u32_le(s_block, EXT2_SB_OFFSET + SB_INCOMPAT) & INCOMPAT_RECOVER) != 0;
+
+    if (!journal_load()) return 0;
+    start = read_be32(s_journal.super, JSB_START);
+    s_journal.head = s_journal.first;
+    if (start) {
+        if (start < s_journal.first || start >= s_journal.length ||
+            !journal_scan(start, &end, 0) || !journal_scan(start, &end, 1)) return 0;
+        *replayed = 1;
+    }
+    if (ext2_is_read_only()) return 1;
+    if ((start || recover) && (!device_flush() || !journal_mark_clean())) return 0;
+    s_journal.active = ext2_block_device() != 0;
+    return 1;
+}
+
+static int load_geometry(void) {
+    u32 compat, incompat, ro_compat;
+    u32 room = s_ext2_sectors / EXT2_SECTORS_PER_BLOCK;
+
+    if (!read_block(0, s_block)) {
+        terminal_puts("ext2: cannot read superblock\n");
+        return 0;
+    }
+    if (read_u16_le(s_block, EXT2_SB_OFFSET + SB_MAGIC) != EXT2_SUPER_MAGIC) {
+        terminal_puts("ext2: bad superblock magic\n");
+        return 0;
+    }
+    s_total_inodes = read_u32_le(s_block, EXT2_SB_OFFSET + SB_INODES);
+    s_total_blocks = read_u32_le(s_block, EXT2_SB_OFFSET + SB_BLOCKS);
+    s_blocks_per_group = read_u32_le(s_block, EXT2_SB_OFFSET + SB_BLOCKS_PER_GROUP);
+    s_inodes_per_group = read_u32_le(s_block, EXT2_SB_OFFSET + SB_INODES_PER_GROUP);
+    compat = read_u32_le(s_block, EXT2_SB_OFFSET + SB_COMPAT);
+    incompat = read_u32_le(s_block, EXT2_SB_OFFSET + SB_INCOMPAT);
+    ro_compat = read_u32_le(s_block, EXT2_SB_OFFSET + SB_RO_COMPAT);
+    s_first_meta_bg = incompat & INCOMPAT_META_BG
+        ? read_u32_le(s_block, EXT2_SB_OFFSET + SB_FIRST_META_BG) : 0u;
+    s_groups = s_blocks_per_group
+        ? (s_total_blocks + s_blocks_per_group - 1u) / s_blocks_per_group : 0u;
+#ifdef WYSE_USB_SESSION
+    if (s_usb_session && room > SESSION_BLOCKS) room = SESSION_BLOCKS;
+#endif
+    if (read_u32_le(s_block, EXT2_SB_OFFSET + SB_LOG_BLOCK_SIZE) != 2u ||
+        read_u32_le(s_block, EXT2_SB_OFFSET + SB_FIRST_DATA_BLOCK) != 0u ||
+        read_u16_le(s_block, EXT2_SB_OFFSET + SB_INODE_SIZE) != EXT2_INODE_SIZE ||
+        !s_groups || s_blocks_per_group > EXT2_MAX_BLOCKS_PER_GROUP ||
+        !s_inodes_per_group || s_inodes_per_group > EXT2_MAX_BLOCKS_PER_GROUP ||
+        s_total_inodes / s_inodes_per_group != s_groups ||
+        s_total_inodes % s_inodes_per_group || s_total_blocks > room ||
+        (incompat & ~(INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_META_BG)) ||
+        !(incompat & INCOMPAT_FILETYPE) ||
+        (ro_compat & ~(RO_COMPAT_SPARSE | RO_COMPAT_LARGE)) ||
+        ((incompat & INCOMPAT_META_BG) &&
+         (!s_first_meta_bg || !(ro_compat & RO_COMPAT_SPARSE)))) {
+        terminal_puts("ext2: unsupported geometry\n");
+        return 0;
+    }
+    /* Growing keeps one block of old-style descriptors. */
+    s_limit_blocks = (compat & COMPAT_RESIZE_INODE) || !(ro_compat & RO_COMPAT_SPARSE) ||
+                     s_blocks_per_group != EXT2_MAX_BLOCKS_PER_GROUP ||
+                     (s_groups > EXT2_DESCS_PER_BLOCK && s_first_meta_bg != 1u) ||
+                     s_first_meta_bg > 1u
+        ? s_total_blocks : room;
+    s_group.loaded = 0;
+    s_table_group = 0xFFFFFFFFu;
+    return 1;
+}
+
+static int load_totals(void) {
+    s_free_blocks = 0;
+    s_free_inodes = 0;
+    for (u32 group = 0; group < s_groups; group++) {
+        u32 off = (group % EXT2_DESCS_PER_BLOCK) * EXT2_DESC_SIZE;
+        if ((group == 0u || off == 0u) && !read_block(group_desc_block(group), s_meta)) return 0;
+        s_free_blocks += read_u16_le(s_meta, off + 12u);
+        s_free_inodes += read_u16_le(s_meta, off + 14u);
+    }
+    if (!read_block(0, s_meta)) return 0;
+    s_totals_dirty = s_free_blocks != read_u32_le(s_meta, EXT2_SB_OFFSET + SB_FREE_BLOCKS) ||
+                     s_free_inodes != read_u32_le(s_meta, EXT2_SB_OFFSET + SB_FREE_INODES);
+    return 1;
+}
+
+static u32 inode_table_blocks(void) {
+    return (s_inodes_per_group * EXT2_INODE_SIZE + EXT2_BLOCK_SIZE - 1u) / EXT2_BLOCK_SIZE;
+}
+
+/* Does this group hold a copy of the descriptors? */
+static u32 group_has_descs(u32 group) {
+    u32 slot = group % EXT2_DESCS_PER_BLOCK;
+    if (group < EXT2_DESCS_PER_BLOCK) return group_has_super(group) ? 1u : 0u;
+    return slot <= 1u || slot == EXT2_DESCS_PER_BLOCK - 1u ? 1u : 0u;
+}
+
+/* e2fsck falls back to these. Losing one costs nothing else. */
+static void write_backups(void) {
+    for (u32 group = 1; group < s_groups; group++) {
+        u32 base = group * s_blocks_per_group;
+        u32 super = group_has_super(group) ? 1u : 0u;
+        if (super && read_block(0, s_block)) {
+            u32 flags = read_u32_le(s_block, EXT2_SB_OFFSET + SB_INCOMPAT);
+            k_memcpy(s_block2, s_block + EXT2_SB_OFFSET, 1024u);
+            k_memset(s_block2 + 1024u, 0, EXT2_BLOCK_SIZE - 1024u);
+            write_u32_le(s_block2, SB_INCOMPAT, flags & ~INCOMPAT_RECOVER);
+            write_u16_le(s_block2, SB_GROUP_NUMBER, (u16)group);
+            (void)device_write_block(base, s_block2);
+        }
+        if (group_has_descs(group) && group_desc_block(group) != base + super &&
+            read_block(group_desc_block(group), s_block)) {
+            (void)device_write_block(base + super, s_block);
+        }
+    }
+}
+
+static int add_group(void) {
+    u32 group = s_groups;
+    u32 base = group * s_blocks_per_group;
+    u32 left = s_limit_blocks - base;
+    u32 size = left < s_blocks_per_group ? left : s_blocks_per_group;
+    u32 table = base + (group_has_super(group) ? 1u : 0u) + group_has_descs(group) + 2u;
+    u32 used = table - base + inode_table_blocks();
+    u32 off = (group % EXT2_DESCS_PER_BLOCK) * EXT2_DESC_SIZE;
+    u32 chunk = EXT2_WRITE_CHUNK_SIZE / EXT2_BLOCK_SIZE;
+
+    if (size < used + 1024u) {
+        s_limit_blocks = s_total_blocks;
+        return 1;
+    }
+    if (!flush_group()) return 0;
+    s_group.loaded = 0;
+    k_memset(s_data_buf, 0, EXT2_WRITE_CHUNK_SIZE);
+    for (u32 done = 0; done < inode_table_blocks(); done += chunk) {
+        u32 count = inode_table_blocks() - done;
+        if (!device_write_blocks(table + done, count < chunk ? count : chunk, s_data_buf)) return 0;
+    }
+
+    if (group >= EXT2_DESCS_PER_BLOCK) s_first_meta_bg = 1;
+    if (off == 0u) k_memset(s_meta, 0, EXT2_BLOCK_SIZE);
+    else if (!read_block(group_desc_block(group), s_meta)) return 0;
+    k_memset(s_meta + off, 0, EXT2_DESC_SIZE);
+    write_u32_le(s_meta, off, table - 2u);
+    write_u32_le(s_meta, off + 4u, table - 1u);
+    write_u32_le(s_meta, off + 8u, table);
+    if (!write_block(group_desc_block(group), s_meta)) return 0;
+
+    k_memset(s_block_bitmap, 0, EXT2_BLOCK_SIZE);
+    k_memset(s_inode_bitmap, 0, EXT2_BLOCK_SIZE);
+    for (u32 i = 0; i < used; i++) bit_set(s_block_bitmap, i);
+    for (u32 i = size; i < EXT2_BLOCK_SIZE * 8u; i++) bit_set(s_block_bitmap, i);
+    for (u32 i = s_inodes_per_group; i < EXT2_BLOCK_SIZE * 8u; i++) bit_set(s_inode_bitmap, i);
+    s_group.index = group;
+    s_group.block_bitmap = table - 2u;
+    s_group.inode_bitmap = table - 1u;
+    s_group.free_blocks = size - used;
+    s_group.free_inodes = s_inodes_per_group;
+    s_group.dirs = 0;
+    s_group.block_dirty = s_group.inode_dirty = 1;
+    s_group.loaded = 1;
+    s_groups++;
+    s_total_blocks += size;
+    s_total_inodes += s_inodes_per_group;
+    s_free_blocks += size - used;
+    s_free_inodes += s_inodes_per_group;
+    if (!flush_group() || !sync_with_totals()) return 0;
+    write_backups();
+    return 1;
+}
+
+/* Make the volume one step larger: fill its last group, or add another. */
+static int grow_volume(void) {
+    u32 last = s_groups - 1u;
+    u32 size = group_size(last);
+    u32 add = s_blocks_per_group - size;
+
+    if (!ext2_sync()) return 0;
+    if (!add) return add_group();
+    if (add > s_limit_blocks - s_total_blocks) add = s_limit_blocks - s_total_blocks;
+    if (!load_group(last)) return 0;
+    for (u32 i = 0; i < add; i++) bit_clear(s_block_bitmap, size + i);
+    s_group.free_blocks += add;
+    s_group.block_dirty = 1;
+    s_total_blocks += add;
+    s_free_blocks += add;
+    return flush_group() && sync_with_totals();
+}
+
+/*
+ * Images come without a journal, which would only waste space in one that runs
+ * from RAM. Add it before the first change to a volume on a disk.
+ *
+ * If this is cut short, the journal inode is either still empty or lists all
+ * its blocks, and the next attempt carries on from there.
+ */
+static int journal_create(void) {
+    ext2_inode_t inode;
+    u32 first = 0;
+    int ok;
+
+    if (!read_inode(JOURNAL_INO, &inode)) return 0;
+    bitmap_write_defer_begin();
+    if (inode.block[0]) {
+        first = inode.block[12];
+        ok = inode.size == JOURNAL_BLOCKS * EXT2_BLOCK_SIZE && inode.block[0] == first + 1u &&
+             first + JOURNAL_BLOCKS < s_total_blocks && load_group(first / s_blocks_per_group);
+        for (u32 i = 0; ok && i <= JOURNAL_BLOCKS; i++) {
+            u32 bit = first % s_blocks_per_group + i;
+            if (bit_test(s_block_bitmap, bit)) continue;
+            bit_set(s_block_bitmap, bit);
+            s_group.free_blocks--;
+            s_free_blocks--;
+            s_group.block_dirty = 1;
+        }
+    } else {
+        ok = alloc_block_run(JOURNAL_BLOCKS + 1u, &first);
+        k_memset(s_data_buf, 0, EXT2_WRITE_CHUNK_SIZE);
+        for (u32 done = 0; ok && done < JOURNAL_BLOCKS;
+             done += EXT2_WRITE_CHUNK_SIZE / EXT2_BLOCK_SIZE) {
+            ok = device_write_blocks(first + 1u + done, EXT2_WRITE_CHUNK_SIZE / EXT2_BLOCK_SIZE,
+                                     s_data_buf);
+        }
+        k_memset(s_block, 0, EXT2_BLOCK_SIZE);
+        write_be32(s_block, 0, JOURNAL_MAGIC);
+        write_be32(s_block, 4u, JOURNAL_SUPER_V2);
+        write_be32(s_block, JSB_BLOCK_SIZE, EXT2_BLOCK_SIZE);
+        write_be32(s_block, JSB_LENGTH, JOURNAL_BLOCKS);
+        write_be32(s_block, JSB_FIRST, 1u);
+        write_be32(s_block, JSB_SEQUENCE, 1u);
+        write_be32(s_block, JSB_USERS, 1u);
+        ok = ok && device_write_block(first + 1u, s_block);
+        k_memset(s_block, 0, EXT2_BLOCK_SIZE);
+        for (u32 i = EXT2_DIRECT_BLOCKS; i < JOURNAL_BLOCKS; i++) {
+            write_u32_le(s_block, (i - EXT2_DIRECT_BLOCKS) * 4u, first + 1u + i);
+        }
+        ok = ok && device_write_block(first, s_block) && device_flush();
+        k_memset(&inode, 0, sizeof(inode));
+        inode.mode = EXT2_S_IFREG | 0600u;
+        inode.links_count = 1;
+        inode.size = JOURNAL_BLOCKS * EXT2_BLOCK_SIZE;
+        inode.blocks_512 = (JOURNAL_BLOCKS + 1u) * EXT2_SECTORS_PER_BLOCK;
+        inode.atime = inode.ctime = inode.mtime = ext2_now();
+        for (u32 i = 0; i < EXT2_DIRECT_BLOCKS; i++) inode.block[i] = first + 1u + i;
+        inode.block[12] = first;
+        ok = ok && write_inode(JOURNAL_INO, &inode) && device_flush();
+        if (!ok && first) {
+            /* Give the blocks back, once nothing can claim them. */
+            k_memset(&inode, 0, sizeof(inode));
+            if (write_inode(JOURNAL_INO, &inode)) {
+                for (u32 i = 0; i <= JOURNAL_BLOCKS; i++) (void)free_block(first + i);
+            } else {
+                /* The disk may hold either version, so leave it alone. */
+                s_group.loaded = 0;
+                s_journal.failed = 1;
+                bitmap_write_defer_end();
+                return 0;
+            }
+        }
+    }
+    if (!bitmap_write_defer_end() || !ok || !write_totals() || !device_flush() ||
+        !read_block(0, s_block)) return 0;
+    write_u32_le(s_block, EXT2_SB_OFFSET + SB_JOURNAL_INO, JOURNAL_INO);
+    write_u32_le(s_block, EXT2_SB_OFFSET + SB_COMPAT,
+                 read_u32_le(s_block, EXT2_SB_OFFSET + SB_COMPAT) | COMPAT_HAS_JOURNAL);
+    /* Linux keeps a spare copy of the inode's block list here. */
+    s_block[EXT2_SB_OFFSET + SB_JOURNAL_BACKUP] = 1;
+    for (u32 i = 0; i < EXT2_N_BLOCKS; i++) {
+        write_u32_le(s_block, EXT2_SB_OFFSET + SB_JOURNAL_BLOCKS + i * 4u, inode.block[i]);
+    }
+    write_u32_le(s_block, EXT2_SB_OFFSET + SB_JOURNAL_BLOCKS + 16u * 4u, inode.size);
+    return device_write_block(0, s_block) && device_flush() && journal_open(&(int){0});
+}
+
+/* Every change starts here, while nothing is half done. */
+static int begin_change(void) {
+    if (ext2_is_read_only() || s_journal.failed) return 0;
+    if (s_want_journal) {
+        s_want_journal = 0;
+        /* Any failure so far has left a volume that works without one. */
+        if (!journal_create()) terminal_puts("ext2: could not add a journal\n");
+    }
+    if (!s_journal.active) return 1;
+    if (s_journal.count > JOURNAL_BUFFERS / 2u ||
+        (s_journal.freed && s_free_blocks < s_journal.freed + 1024u)) {
+        if (!flush_group() || !journal_commit(s_journal.count > JOURNAL_BUFFERS / 2u)) return 0;
+    }
+    while (s_free_blocks < EXT2_GROW_BELOW && s_total_blocks < s_limit_blocks) {
+        if (!grow_volume()) return 0;
+    }
+    return !s_journal.failed;
+}
+
+/* Leave a volume that needs no recovery. A later change opens it again. */
+int ext2_close(void) {
+    if (!sync_with_totals()) return 0;
+    if (s_journal.active && (!journal_commit(1) || s_journal.failed)) return 0;
+    return !s_journal.active || !s_journal.in_use || journal_mark_clean();
+}
+
 int ext2_init(void) {
 #ifdef WYSE_USB_SESSION
     /* Even block zero may have been cached by an unsuccessful USB mount. */
     if (s_usb_session) {
-        for (u32 i = 0; i < EXT2_TOTAL_BLOCKS; i++) {
+        for (u32 i = 0; i < SESSION_BLOCKS; i++) {
             if (s_session_pages[i]) {
                 pmm_free_frame(paging_kernel_virt_to_phys(s_session_pages[i]));
                 s_session_pages[i] = 0;
@@ -1953,13 +2790,21 @@ int ext2_init(void) {
     s_recovery_offsets = 0;
 #endif
     s_initialised = 0;
-    s_bitmaps_loaded = 0;
-    s_block_bitmap_dirty = 0;
-    s_inode_bitmap_dirty = 0;
     s_totals_dirty = 0;
-    s_used_dirs_delta = 0;
     s_bitmap_write_defer_depth = 0;
-    s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
+    s_next_alloc_block = 0;
+    k_memset(&s_group, 0, sizeof(s_group));
+    s_journal.active = 0;
+    s_journal.failed = 0;
+    s_journal.in_use = 0;
+    s_journal.must_empty = 0;
+    s_journal.torn = 0;
+    s_journal.used = 0;
+    s_journal.count = 0;
+    s_journal.dirty = 0;
+    s_journal.freed = 0;
+    s_journal.freed_groups = 0;
+    s_journal.freed_elsewhere = 0;
 
     if (!ext2_alloc_load_buffer()) {
         return 0;
@@ -1971,7 +2816,7 @@ int ext2_init(void) {
         s_ext2_lba = 0;
         s_ext2_sectors = s_ramdisk_size / SECTOR_SIZE;
 #ifdef WYSE_USB_SESSION
-        if (!use_recovery_volume() && s_ramdisk_size != EXT2_TOTAL_BLOCKS * EXT2_BLOCK_SIZE) {
+        if (!use_recovery_volume() && s_ramdisk_size != SESSION_BLOCKS * EXT2_BLOCK_SIZE) {
             terminal_puts("ext2: invalid BIOS recovery image\n");
             return 0;
         }
@@ -2014,7 +2859,7 @@ int ext2_init(void) {
         }
 #if defined(WYSE_USB_SESSION) && !defined(WYSE_USB_PERSIST)
         if (s_block_dev->boot_media) {
-            if (s_ext2_sectors < EXT2_TOTAL_BLOCKS * EXT2_SECTORS_PER_BLOCK ||
+            if (s_ext2_sectors < SESSION_BLOCKS * EXT2_SECTORS_PER_BLOCK ||
                 s_ext2_lba > s_block_dev->sector_count ||
                 s_ext2_sectors > s_block_dev->sector_count - s_ext2_lba) return 0;
             s_usb_session = 1;
@@ -2027,22 +2872,24 @@ int ext2_init(void) {
         return 0;
     }
 
-    if (!read_block(0, s_block)) {
-        terminal_puts("ext2: cannot read superblock\n");
+    int replayed = 0;
+    if (!load_geometry()) return 0;
+    if (read_u32_le(s_block, EXT2_SB_OFFSET + SB_COMPAT) & COMPAT_HAS_JOURNAL) {
+        if (!journal_open(&replayed)) {
+            terminal_puts("ext2: journal needs repair on another system\n");
+            return 0;
+        }
+        /* The last commit may have changed the superblock. */
+        if (replayed && !load_geometry()) return 0;
+    }
+    if (!load_totals()) {
+        terminal_puts("ext2: cannot read group descriptors\n");
         return 0;
     }
-    u32 sb = 1024u;
-    if (read_u16_le(s_block, sb + 56u) != EXT2_SUPER_MAGIC) {
-        terminal_puts("ext2: bad superblock magic\n");
-        return 0;
-    }
-    if (read_u32_le(s_block, sb + 24u) != 2u ||
-        read_u32_le(s_block, sb + 0u) != EXT2_TOTAL_INODES ||
-        read_u32_le(s_block, sb + 4u) != EXT2_TOTAL_BLOCKS ||
-        read_u16_le(s_block, sb + 88u) != EXT2_INODE_SIZE) {
-        terminal_puts("ext2: unsupported geometry\n");
-        return 0;
-    }
+    /* Without a journal the limit is only how large it could become. */
+    s_want_journal = !s_journal.active && ext2_block_device() && !ext2_is_read_only() &&
+                     (s_limit_blocks > s_total_blocks ||
+                      s_free_blocks > JOURNAL_BLOCKS + EXT2_GROW_ROOM);
     if (!read_inode(EXT2_ROOT_INO, &(ext2_inode_t){0})) {
         terminal_puts("ext2: root inode read failed\n");
         return 0;
@@ -2062,40 +2909,55 @@ int ext2_init(void) {
         terminal_put_uint(s_ext2_lba);
         terminal_puts(" dev=");
         terminal_puts(s_block_dev && s_block_dev->name ? s_block_dev->name : "?");
+        terminal_puts(" size=");
+        terminal_put_uint(s_total_blocks / 256u);
+        terminal_putc('/');
+        terminal_put_uint(s_limit_blocks / 256u);
+        terminal_puts(s_journal.active ? " MB journal" : s_want_journal ? " MB new" : " MB");
+        if (replayed) terminal_puts(" recovered");
     }
     terminal_putc('\n');
     return 1;
 }
 
-int ext2_fsinfo(ext2_fsinfo_t* out) {
-    if (!out || !s_initialised || !read_bitmaps()) return 0;
+/* Byte counts stop at 4 GiB. Callers that can show more use the clusters. */
+static u32 clusters_to_bytes(u32 clusters) {
+    return clusters > 0xFFFFFFFFu / EXT2_BLOCK_SIZE ? 0xFFFFFFFFu : clusters * EXT2_BLOCK_SIZE;
+}
 
-    u32 free_blocks = 0;
-    for (u32 i = EXT2_FIRST_DATA_BLOCK; i < EXT2_TOTAL_BLOCKS; i++) {
-        if (!bit_test(s_block_bitmap, i)) free_blocks++;
-    }
-    u32 data_blocks = EXT2_TOTAL_BLOCKS - EXT2_FIRST_DATA_BLOCK;
+/* Space the volume can still grow into counts as free. */
+int ext2_fsinfo(ext2_fsinfo_t* out) {
+    u32 room;
+    u32 new_groups;
+    u32 overhead;
+
+    if (!out || !s_initialised) return 0;
+    room = s_journal.active || s_want_journal ? s_limit_blocks - s_total_blocks : 0u;
+    new_groups = room / s_blocks_per_group;
+    overhead = new_groups * (inode_table_blocks() + 4u);
     out->cluster_bytes = EXT2_BLOCK_SIZE;
-    out->total_clusters = data_blocks;
-    out->free_clusters = free_blocks;
-    out->total_bytes = data_blocks * EXT2_BLOCK_SIZE;
-    out->free_bytes = free_blocks * EXT2_BLOCK_SIZE;
-    out->used_bytes = out->total_bytes - out->free_bytes;
+    out->total_clusters = s_total_blocks + room;
+    out->free_clusters = s_free_blocks + room - overhead;
+    out->total_bytes = clusters_to_bytes(out->total_clusters);
+    out->free_bytes = clusters_to_bytes(out->free_clusters);
+    out->used_bytes = clusters_to_bytes(out->total_clusters - out->free_clusters);
     return 1;
 }
 
 int ext2_fsmap(u32 start_cluster, u32 max_clusters, u8* states, u32* out_clusters) {
-    if (!states || !out_clusters || !s_initialised || !read_bitmaps()) return 0;
-    u32 data_blocks = EXT2_TOTAL_BLOCKS - EXT2_FIRST_DATA_BLOCK;
-    if (start_cluster >= data_blocks || max_clusters == 0) {
-        *out_clusters = 0;
-        return 1;
-    }
-    u32 count = data_blocks - start_cluster;
+    u32 total;
+    u32 count;
+
+    if (!states || !out_clusters || !s_initialised) return 0;
+    total = s_journal.active || s_want_journal ? s_limit_blocks : s_total_blocks;
+    count = start_cluster < total ? total - start_cluster : 0u;
     if (count > max_clusters) count = max_clusters;
     for (u32 i = 0; i < count; i++) {
-        u32 block = EXT2_FIRST_DATA_BLOCK + start_cluster + i;
-        states[i] = bit_test(s_block_bitmap, block) ? 1u : 0u;
+        u32 block = start_cluster + i;
+        states[i] = 0;
+        if (block >= s_total_blocks) continue;
+        if (!load_group(block / s_blocks_per_group)) return 0;
+        if (bit_test(s_block_bitmap, block % s_blocks_per_group)) states[i] = 1u;
     }
     *out_clusters = count;
     return 1;
@@ -2285,7 +3147,7 @@ int ext2_write_path_from_source(const char* path,
                                 const ext2_data_source_t* source,
                                 u32 size) {
     if (!s_initialised || size > EXT2_MAX_WRITE_FILE_BYTES) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     create_path_t create;
     if (!resolve_create_path(path, &create)) return 0;
     u32 ino = 0;
@@ -2311,7 +3173,7 @@ int ext2_write_at_path(const char* path,
                        u32* inout_size,
                        int create) {
     if (!s_initialised || !path || (!data && len > 0) || !inout_size) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (offset + len < offset) return 0;
     u32 new_size = offset + len;
     if (new_size < *inout_size) new_size = *inout_size;
@@ -2338,14 +3200,14 @@ int ext2_resize_path(const char* path, u32 size) {
     resolved_path_t resolved;
 
     if (!s_initialised || !path) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (!resolve_path(path, &resolved) || !inode_is_file(&resolved.inode)) return 0;
     return resize_file(resolved.ino, &resolved.inode, size);
 }
 
 int ext2_mkdir(const char* path) {
     if (!s_initialised) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     create_path_t create;
     if (!resolve_create_path(path, &create)) return 0;
     if (dir_find_entry(create.parent_ino, &create.parent, create.leaf, 0, 0)) return 0;
@@ -2373,8 +3235,7 @@ int ext2_mkdir(const char* path) {
     if (!write_block(block, s_block)) return 0;
     if (!dir_add_entry(create.parent_ino, &create.parent, create.leaf, ino, EXT2_FT_DIR)) return 0;
     create.parent.links_count++;
-    s_used_dirs_delta++;
-    return write_inode(create.parent_ino, &create.parent);
+    return count_directory(ino, 1) && write_inode(create.parent_ino, &create.parent);
 }
 
 /* Drop one name from a file, and the file itself with its last name. */
@@ -2399,7 +3260,7 @@ static int release_file_link(u32 ino, ext2_inode_t* inode) {
 
 int ext2_rm(const char* path) {
     if (!s_initialised) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     create_path_t create;
     if (!resolve_create_path(path, &create)) return 0;
     u32 ino = 0;
@@ -2412,7 +3273,7 @@ int ext2_rm(const char* path) {
 
 int ext2_rmdir(const char* path) {
     if (!s_initialised) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     create_path_t create;
     if (!resolve_create_path(path, &create)) return 0;
     u32 ino = 0;
@@ -2423,9 +3284,8 @@ int ext2_rmdir(const char* path) {
     if (!dir_remove_entry(create.parent_ino, &create.parent, create.leaf)) return 0;
     if (create.parent.links_count > 0) create.parent.links_count--;
     if (!write_inode(create.parent_ino, &create.parent)) return 0;
-    s_used_dirs_delta--;
     inode.links_count = 1;
-    return release_file_link(ino, &inode);
+    return count_directory(ino, -1) && release_file_link(ino, &inode);
 }
 
 int ext2_link(const char* oldpath, const char* newpath) {
@@ -2434,7 +3294,7 @@ int ext2_link(const char* oldpath, const char* newpath) {
     ext2_inode_t inode;
 
     if (!s_initialised || !oldpath || !newpath) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (!resolve_path(oldpath, &old) || !old.has_entry) return 0;
     if (inode_is_dir(&old.inode)) return 0;
     if (!resolve_create_path(newpath, &create)) return 0;
@@ -2457,7 +3317,7 @@ int ext2_symlink(const char* target, const char* linkpath) {
     u32 len;
 
     if (!s_initialised || !target || !linkpath) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     len = (u32)k_strlen(target);
     if (len == 0u || len > EXT2_SYMLINK_LIMIT) return 0;
     if (!resolve_create_path(linkpath, &create)) return 0;
@@ -2507,7 +3367,7 @@ int ext2_chmod(const char* path, u16 mode) {
     resolved_path_t resolved;
 
     if (!s_initialised || !path) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (!resolve_path(path, &resolved) || !resolved.has_entry) return 0;
     resolved.inode.mode = (u16)((resolved.inode.mode & EXT2_S_IFMT) | (mode & 07777u));
     resolved.inode.ctime = ext2_now();
@@ -2518,7 +3378,7 @@ int ext2_chown(const char* path, u16 uid, u16 gid) {
     resolved_path_t resolved;
 
     if (!s_initialised || !path) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (!resolve_path(path, &resolved) || !resolved.has_entry) return 0;
     resolved.inode.uid = uid;
     resolved.inode.gid = gid;
@@ -2530,7 +3390,7 @@ int ext2_utimes(const char* path, u32 atime, u32 mtime) {
     resolved_path_t resolved;
 
     if (!s_initialised || !path) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (!resolve_path(path, &resolved) || !resolved.has_entry) return 0;
     resolved.inode.atime = atime;
     resolved.inode.mtime = mtime;
@@ -2542,7 +3402,7 @@ int ext2_lutimes(const char* path, u32 atime, u32 mtime) {
     resolved_path_t resolved;
 
     if (!s_initialised || !path) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (!resolve_lpath(path, &resolved) || !resolved.has_entry) return 0;
     resolved.inode.atime = atime;
     resolved.inode.mtime = mtime;
@@ -2557,7 +3417,7 @@ int ext2_mknod(const char* path, u16 mode, u32 rdev) {
     u16 type = (u16)(mode & EXT2_S_IFMT);
 
     if (!s_initialised || !path) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     if (type != EXT2_S_IFCHR && type != EXT2_S_IFBLK &&
         type != EXT2_S_IFIFO && type != EXT2_S_IFSOCK &&
         type != EXT2_S_IFREG) {
@@ -2695,7 +3555,7 @@ int ext2_dirents_read(const char* path,
 }
 
 int ext2_copy(const char* src, const char* dst) {
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     u32 size = 0;
     const u8* data = ext2_load(src, &size);
     if (!data) return 0;
@@ -2748,7 +3608,7 @@ static int adjust_links(u32 ino, int delta) {
 
 /* Is directory ino the same as, or somewhere below, directory top? */
 static int dir_is_within(u32 ino, u32 top) {
-    for (u32 depth = 0; depth < EXT2_TOTAL_INODES; depth++) {
+    for (u32 depth = 0; depth < s_total_inodes; depth++) {
         ext2_inode_t dir;
         u32 parent = 0;
         if (ino == top) return 1;
@@ -2777,7 +3637,7 @@ static void move_drop_spare_link(const create_path_t* dst, u32 ino) {
 
 int ext2_move(const char* src, const char* dst) {
     if (!s_initialised) return 0;
-    if (ext2_read_only()) return 0;
+    if (!begin_change()) return 0;
     create_path_t src_path;
     if (!resolve_create_path(src, &src_path)) return 0;
     u32 ino = 0;

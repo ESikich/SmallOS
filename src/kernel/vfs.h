@@ -38,6 +38,8 @@ int vfs_write_path(const char* path, const u8* data, u32 size);
 int vfs_unlink(const char* path);
 int vfs_rename(const char* src, const char* dst);
 int vfs_sync(void);
+void vfs_sync_if_due(void);
+int vfs_close_volume(void);
 int vfs_fsinfo(ext2_fsinfo_t* out);
 int vfs_fsmap(u32 start_cluster, u32 max_clusters, u8* states, u32* out_clusters);
 int vfs_link(const char* oldpath, const char* newpath);

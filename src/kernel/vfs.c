@@ -1056,6 +1056,19 @@ int vfs_sync(void) {
     return ok;
 }
 
+/* Write out changes that no close, rename or sync has asked for yet. */
+void vfs_sync_if_due(void) {
+    if (ext2_sync_due()) (void)vfs_sync();
+}
+
+int vfs_close_volume(void) {
+    int ok;
+    unsigned int flags = ext2_lock();
+    ok = ext2_close();
+    ext2_unlock(flags);
+    return ok;
+}
+
 int vfs_link(const char* oldpath, const char* newpath) {
     int ok;
     unsigned int flags = ext2_lock();

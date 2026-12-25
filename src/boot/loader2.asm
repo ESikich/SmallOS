@@ -478,8 +478,14 @@ load_ramdisk:
 %if WYSE_RECOVERY_SECTORS <= 0 || WYSE_RECOVERY_SECTORS > 65535
 %error Invalid Wyse recovery archive size
 %endif
+%ifdef WYSE_RECOVERY_BEFORE_EXT2
+    ; It follows the kernel, so ext2 can come last and grow.
+    mov eax, [KERNEL_LBA]
+    add eax, [KERNEL_SECTORS]
+%else
     ; Packed recovery follows the ordinary ext2 partition on disk.
     add eax, edx
+%endif
     mov [RAMDISK_LBA], eax
     mov edx, WYSE_RECOVERY_SECTORS
     mov [RAMDISK_SECTORS], edx

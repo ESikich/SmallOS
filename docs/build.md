@@ -481,7 +481,8 @@ Shell. It verifies editor persistence, cancellation recovery, intact background 
 clean exit, return to the shell prompt, and removal of its temporary guest
 filesystem fixtures. `make gui-unit` runs the fast host-side GUI/model tests,
 including registry, window-manager, modal/control, client-surface, application
-model, and module-boundary coverage.
+model, and module-boundary coverage. `make ext2-unit` tests the ext2 driver on
+the host: power cuts, write errors and growth. `make test` runs both first.
 `make display-smoke` runs all three display smokes.
 The visual screenshot checks use QEMU's VNC display backend by default so the
 VM can stay daemonized while still rendering screenshots. They are

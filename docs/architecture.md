@@ -820,8 +820,8 @@ byte offset 1024    ext2 superblock
 block 1             block group descriptor table
 block 2             block bitmap
 block 3             inode bitmap
-blocks 4-35         inode table
-block 36+           file and directory data blocks
+blocks 4-131        inode table
+block 132+          file and directory data blocks
 ```
 
 The ext2 start LBA is computed during final image assembly by `mkimage` as `kernel_lba + kernel_sectors` and written into partition entry 1 of the MBR partition table. `loader2.asm` reads partition entry 0 to load the kernel. With the default `BOOT_RAMDISK_FALLBACK=never` policy, normal VM/IDE boots skip the fallback preload. `BOOT_RAMDISK_FALLBACK=auto` preloads the used portion of partition entry 1 only when EDD does not identify the boot drive as USB or ATA. USB image and explicit fallback targets force `BOOT_RAMDISK_FALLBACK=always` so hardware-oriented builds retain a BIOS preload path, while direct QEMU USB storage runs keep it disabled to test `usb0` directly. At runtime, the storage policy selects a block backend, reads sector 0 through that backend, extracts the ext2 partition metadata, and uses it to locate the live volume. It tries writable ATA first, then USB mass storage (`usb0`), then the preloaded RAM fallback when one exists.

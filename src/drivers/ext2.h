@@ -8,7 +8,7 @@ typedef unsigned short u16;
 typedef unsigned char  u8;
 
 #define EXT2_MAX_LOAD_FILE_BYTES   (4u * 1024u * 1024u)
-#define EXT2_MAX_WRITE_FILE_BYTES  (15u * 1024u * 1024u)
+#define EXT2_MAX_WRITE_FILE_BYTES  (1024u * 1024u * 1024u)
 
 typedef int (*ext2_read_source_fn)(void* ctx, u32 offset, u8* out, u32 len);
 typedef int (*ext2_write_sink_fn)(void* ctx, u32 offset, const u8* data, u32 len);
@@ -60,6 +60,8 @@ void ext2_unlock(unsigned int flags);
 int ext2_lock_busy(void);
 void ext2_wait_idle(void);
 int ext2_sync(void);
+int ext2_sync_due(void);
+int ext2_close(void);
 block_device_t* ext2_block_device(void);
 void ext2_use_block_device(block_device_t* dev);
 void ext2_use_boot_ramdisk(int enable);

@@ -81,6 +81,7 @@ def main() -> int:
     parser.add_argument("--loader-size", type=int, required=True)
     parser.add_argument("--kernel-load-addr", type=lambda s: int(s, 0), default=None)
     parser.add_argument("--reserved-before", type=lambda s: int(s, 0), default=None)
+    parser.add_argument("--fs-room-mb", type=int, default=0)
     parser.add_argument("--boot-partition-table-offset", type=int, required=True)
     parser.add_argument("--boot-partition-entry-size", type=int, required=True)
     args = parser.parse_args()
@@ -105,6 +106,7 @@ def main() -> int:
     kernel_sectors = kernel_padded_size // args.sector_size
     fs_lba = kernel_lba + kernel_sectors
     fs_sectors = len(fs) // args.sector_size
+    room = args.fs_room_mb << 20
 
     if args.kernel_load_addr is not None and args.reserved_before is not None:
         kernel_end = args.kernel_load_addr + len(kernel)
@@ -112,14 +114,14 @@ def main() -> int:
                f"kernel image overlaps reserved loader memory: "
                f"end 0x{kernel_end:x} > 0x{args.reserved_before:x}")
 
-    expected_size = args.sector_size + len(loader2) + kernel_padded_size + len(fs)
+    expected_size = args.sector_size + len(loader2) + kernel_padded_size + len(fs) + room
     expect(len(image) == expected_size,
            f"image size mismatch: expected {expected_size}, got {len(image)}")
 
     write_partition_entry(boot, args.boot_partition_table_offset + 0 * args.boot_partition_entry_size,
                           0x80, 0x83, kernel_lba, kernel_sectors)
     write_partition_entry(boot, args.boot_partition_table_offset + 1 * args.boot_partition_entry_size,
-                          0x00, 0x83, fs_lba, fs_sectors)
+                          0x00, 0x83, fs_lba, fs_sectors + room // args.sector_size)
     patch_loader2_layout(loader2, kernel_lba, kernel_sectors, fs_lba, fs_sectors)
     expect(image[:len(boot)] == boot, "boot sector bytes do not match patched boot.bin")
     expect(image[args.sector_size:args.sector_size + len(loader2)] == loader2,

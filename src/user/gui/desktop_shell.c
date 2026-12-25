@@ -354,7 +354,7 @@ void gui_desktop_shell_draw_taskbar(gfx_surface_t* s) {
         ordinal++;
     }
     copy_text(status, "Free ", sizeof(status));
-    if (sys_fsinfo(&fs) == 0) { number(fs.free_bytes / 1024u, num); append_text(status, num, sizeof(status)); append_text(status, "K", sizeof(status)); }
+    if (sys_fsinfo(&fs) == 0) { unsigned int kb = fs.free_clusters * (fs.cluster_bytes / 1024u); int large = kb >= 100u * 1024u; number(large ? kb / 1024u : kb, num); append_text(status, num, sizeof(status)); append_text(status, large ? "M" : "K", sizeof(status)); }
     else append_text(status, "?", sizeof(status));
     if (gui_preferences_performance_visible()) { append_text(status, " P", sizeof(status)); number(g_shell.services.shown_presents ? g_shell.services.shown_presents() : 0, num); append_text(status, num, sizeof(status)); }
     if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && gmtime_r(&ts.tv_sec, &tm)) {

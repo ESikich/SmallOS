@@ -1,5 +1,6 @@
 #include "syscall_internal.h"
 #include "system.h"
+#include "../drivers/terminal.h"
 #include "process.h"
 #include "uapi_errno.h"
 
@@ -102,7 +103,10 @@ void syscall_handler_main(syscall_regs_t* regs) {
         }
 
         case SYS_HALT:
-            (void)process_sync_files();
+            /* Only now is it safe to cut the power. */
+            terminal_puts(process_sync_files()
+                              ? "System halted.\n"
+                              : "Some changes could not be saved.\nSystem halted.\n");
             system_halt();
             regs->eax = 0;
             break;

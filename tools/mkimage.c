@@ -30,6 +30,7 @@ typedef struct {
     const char* out_path;
     u32 sector_size;
     u32 loader_size;
+    u32 fs_room_mb;
     u32 boot_partition_table_offset;
     u32 boot_partition_entry_size;
 } Options;
@@ -96,6 +97,8 @@ static void parse_args(int argc, char** argv, Options* opt) {
             opt->sector_size = parse_u32(argv[++i], "sector size");
         } else if (strcmp(argv[i], "--loader-size") == 0 && i + 1 < argc) {
             opt->loader_size = parse_u32(argv[++i], "loader size");
+        } else if (strcmp(argv[i], "--fs-room-mb") == 0 && i + 1 < argc) {
+            opt->fs_room_mb = parse_u32(argv[++i], "filesystem room");
         } else if (strcmp(argv[i], "--boot-partition-table-offset") == 0 && i + 1 < argc) {
             opt->boot_partition_table_offset = parse_u32(argv[++i], "boot partition table offset");
         } else if (strcmp(argv[i], "--boot-partition-entry-size") == 0 && i + 1 < argc) {
@@ -297,6 +300,8 @@ int main(int argc, char** argv) {
     }
     u32 fs_lba = kernel_lba + kernel_sectors;
     u32 fs_sectors = (u32)(fs_size / opt.sector_size);
+    /* Empty space the filesystem can grow into. Stage 2 need not know. */
+    u32 room_sectors = opt.fs_room_mb * (1024u * 1024u / opt.sector_size);
 
     /*
      * Populate the MBR partition table entries.
@@ -309,7 +314,7 @@ int main(int argc, char** argv) {
                           0x80u, 0x83u, kernel_lba, kernel_sectors);
     write_partition_entry(boot,
                           opt.boot_partition_table_offset + 1u * opt.boot_partition_entry_size,
-                          0x00u, 0x83u, fs_lba, fs_sectors);
+                          0x00u, 0x83u, fs_lba, fs_sectors + room_sectors);
     patch_loader2_layout(loader, loader_size, kernel_lba, kernel_sectors, fs_lba, fs_sectors);
 
     FILE* out = fopen(opt.out_path, "wb");
@@ -320,6 +325,11 @@ int main(int argc, char** argv) {
     write_all(out, kernel, kernel_size, opt.out_path);
     write_zeroes(out, kernel_pad, opt.out_path);
     write_all(out, fs, fs_size, opt.out_path);
+    if (room_sectors &&
+        (fseek(out, (long)((fs_lba + fs_sectors + room_sectors) * (unsigned long long)opt.sector_size - 1u),
+               SEEK_SET) != 0 || fputc(0, out) == EOF)) {
+        die("cannot extend the image");
+    }
 
     if (fclose(out) != 0) {
         die_errno("cannot close output", opt.out_path);
@@ -340,7 +350,7 @@ int main(int argc, char** argv) {
     printf("boot:    kernel partition  LBA %u size %u sectors\n",
            kernel_lba, kernel_sectors);
     printf("boot:    ext2 partition    LBA %u size %u sectors\n",
-           fs_lba, fs_sectors);
+           fs_lba, fs_sectors + room_sectors);
 
     free(boot);
     free(loader);

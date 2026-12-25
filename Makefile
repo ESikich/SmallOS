@@ -184,6 +184,8 @@ STAGE2_STACK_TOP := 0xFF00
 STAGE2_STACK_TOP_PHYS := $(shell printf '0x%X' $$(( $(LOADER2_LOAD_ADDR) + $(STAGE2_STACK_TOP) )))
 STAGE2_STACK_TOP_32 := 0x3FF000
 EXT2_TOTAL_BLOCKS := $(shell awk '/^#define[[:space:]]+TOTAL_BLOCKS[[:space:]]+/ {print $$3}' tools/mkext2.c)
+# Empty space after the filesystem. The kernel grows into it and adds a journal.
+EXT2_ROOM_MB ?= 0
 EXT2_TOTAL_SIZE_MB := $(shell awk '/^#define[[:space:]]+TOTAL_SIZE_MB[[:space:]]+/ {print $$3}' tools/mkext2.c)
 BOOT_PARTITION_TABLE_OFFSET := $(shell awk '/^MBR_PARTITION_TABLE_OFFSET[[:space:]]+equ/ {print $$3}' $(BOOT_DIR)/boot.asm)
 BOOT_PARTITION_ENTRY_SIZE := $(shell awk '/^MBR_PARTITION_ENTRY_SIZE[[:space:]]+equ/ {print $$3}' $(BOOT_DIR)/boot.asm)
@@ -1215,6 +1217,7 @@ $(IMG_FILE): boot-layout-check $(BIN_DIR)/boot.bin $(BIN_DIR)/loader2.bin $(BIN_
 		--loader $(BIN_DIR)/loader2.bin \
 		--kernel $(BIN_DIR)/kernel.bin \
 		--fs $(STATE_EXT2_IMG) \
+		--fs-room-mb $(EXT2_ROOM_MB) \
 		--out $@ \
 		--sector-size $(BOOT_SECTOR_SIZE) \
 		--loader-size $(LOADER2_SIZE_BYTES) \
@@ -1252,6 +1255,7 @@ image-layout-check: $(IMG_FILE)
 		--loader2 $(BIN_DIR)/loader2.bin \
 		--kernel $(BIN_DIR)/kernel.bin \
 		--fs $(STATE_DIR)/ext2.img \
+		--fs-room-mb $(EXT2_ROOM_MB) \
 		--sector-size $(BOOT_SECTOR_SIZE) \
 		--loader-size $(LOADER2_SIZE_BYTES) \
 		--kernel-load-addr $(KERNEL_OFFSET) \
@@ -1356,7 +1360,23 @@ QEMU_USB_STORAGE_FLAGS=-drive if=none,id=stick,format=raw,file=$(IMG_FILE) \
           -serial file:$(SERIAL_LOG) \
           $(QEMU_NETFLAGS)
 
-.PHONY: all image img artifacts dirs deps fractint-source wolf3d-shareware-data wolf3d-source-probe check-third-party dyn-size-report dynamic-link-check dyn-reloc-inventory dynlink-negative-smoke run run-gtk run-sdl run-tap run-headless run-headless-tap run-usb-storage run-headless-usb-storage run-usb-storage-fallback run-headless-usb-storage-fallback usb-storage-smoke usb-storage-write-smoke usb-ramdisk-fallback-smoke gui-unit test framebuffer-smoke vga-smoke gui-smoke display-smoke display-smoke-one socket-eof-smoke socket-parallel-smoke ftp-smoke ftp-loop-smoke cserve-smoke busybox-net-smoke tinyssh-smoke smoke smoke-reboot smoke-halt clean boot-layout-check image-layout-check qemu-image usb-image usb-vbe-image vmdk esxi-vmdk esxi-vmdk-build esxi-deploy esxi-serial-log esxi-smoke verify verify-display verify-network verify-full reset-disk tinycc-host tinycc-host-clean tinycc-smalos busybox-smalos binutils-smalos tinyssh-smalos FORCE
+.PHONY: all image img artifacts dirs deps fractint-source wolf3d-shareware-data wolf3d-source-probe check-third-party dyn-size-report dynamic-link-check dyn-reloc-inventory dynlink-negative-smoke run run-gtk run-sdl run-tap run-headless run-headless-tap run-usb-storage run-headless-usb-storage run-usb-storage-fallback run-headless-usb-storage-fallback usb-storage-smoke usb-storage-write-smoke usb-ramdisk-fallback-smoke gui-unit ext2-unit test framebuffer-smoke vga-smoke gui-smoke display-smoke display-smoke-one socket-eof-smoke socket-parallel-smoke ftp-smoke ftp-loop-smoke cserve-smoke busybox-net-smoke tinyssh-smoke smoke smoke-reboot smoke-halt clean boot-layout-check image-layout-check qemu-image usb-image usb-vbe-image vmdk esxi-vmdk esxi-vmdk-build esxi-deploy esxi-serial-log esxi-smoke verify verify-display verify-network verify-full reset-disk tinycc-host tinycc-host-clean tinycc-smalos busybox-smalos binutils-smalos tinyssh-smalos FORCE
+
+# The kernel's ext2 driver on this computer: power cuts, write errors, growth.
+EXT2_UNIT_DIR=$(BUILD_DIR)/ext2-unit
+ext2-unit: $(TOOLS_DIR)/mkext2 | dirs
+	@mkdir -p $(EXT2_UNIT_DIR)
+	@if ! command -v e2fsck >/dev/null || \
+	    ! echo 'int main(void){return 0;}' | cc -m32 -x c - -o $(EXT2_UNIT_DIR)/m32 2>/dev/null; then \
+		echo 'ext2-unit: SKIPPED, needs e2fsck and 32-bit host libraries'; exit 0; \
+	fi; set -e; cd $(EXT2_UNIT_DIR); \
+	cc -m32 -O2 -w -o journal $(CURDIR)/tests/ext2_journal.c; \
+	cc -m32 -O2 -w -DGROW_ALWAYS -o grow $(CURDIR)/tests/ext2_journal.c; \
+	$(abspath $(TOOLS_DIR))/mkext2 seed.img >/dev/null; \
+	./journal seed.img . 32 1 120 23; \
+	./grow seed.img . 700 2 40 23; \
+	./journal seed.img . 32 3 60 61 errors; \
+	rm -f *.img
 
 gui-unit: | dirs
 	@! grep -Eq 'gfx_open|SYS_INPUT|draw_desktop|compose|modal|gui_wm_' src/user/gui/app.c
@@ -1472,7 +1492,7 @@ dynlink-negative-smoke: $(DYN_NO_LOADER_IMG) $(DYN_NO_LIBC_IMG)
 		--net-mac $(QEMU_NET_MAC) \
 		--timeout $(SMOKE_TIMEOUT)
 
-test: gui-unit
+test: gui-unit ext2-unit
 	@mkdir -p $(BUILD_DIR)
 	@printf '%-38s ' '[test] reset disk'
 	@if $(MAKE) --silent reset-disk SERIAL_CONSOLE=1 >$(TEST_SETUP_LOG) 2>&1; then \

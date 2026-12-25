@@ -75,13 +75,13 @@ void gui_builtin_draw_system(gfx_surface_t* surface, gui_rect_t bounds,
     draw_text(surface, bounds.x + 8, y, "Filesystem", style->subtext); y += 12;
     if (has_fs) {
         builtin_metric(text, sizeof(text), "  total: ",
-                       fs.total_bytes / 1024u, " KB");
+                       fs.total_clusters * (fs.cluster_bytes / 1024u), " KB");
         draw_text(surface, bounds.x + 8, y, text, style->text); y += 12;
         builtin_metric(text, sizeof(text), "  used:  ",
-                       fs.used_bytes / 1024u, " KB");
+                       (fs.total_clusters - fs.free_clusters) * (fs.cluster_bytes / 1024u), " KB");
         draw_text(surface, bounds.x + 8, y, text, style->text); y += 12;
         builtin_metric(text, sizeof(text), "  free:  ",
-                       fs.free_bytes / 1024u, " KB");
+                       fs.free_clusters * (fs.cluster_bytes / 1024u), " KB");
         draw_text(surface, bounds.x + 8, y, text, style->text); y += 12;
         builtin_metric(text, sizeof(text), "  blocks: ", fs.free_clusters, " / ");
         builtin_uint(fs.total_clusters, number); builtin_append(text, number, sizeof(text));

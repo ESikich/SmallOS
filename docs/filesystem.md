@@ -59,7 +59,7 @@ directories. Their runtime contents come from the kernel's virtual proc/dev
 providers, not from ext2 files, but keeping the directories in the root image
 makes normal directory listings expose the mounted pseudo filesystems.
 
-## Fixed geometry
+## Seed geometry
 
 ```text
 sector size           512 bytes
@@ -67,9 +67,9 @@ block size           4096 bytes
 sectors per block       8
 volume size          8192 blocks / 65536 sectors (32 MB)
 inode size            128 bytes
-inode count          1024
+inode count          4096 per block group
 root inode              2
-first data block       36
+first data block       132
 partition type       0x83
 superblock magic   0xEF53
 ```
@@ -83,23 +83,22 @@ byte offset 1024    ext2 superblock
 block 1             block group descriptor table
 block 2             block bitmap
 block 3             inode bitmap
-blocks 4-35         inode table
-block 36+           file and directory data blocks
+blocks 4-131        inode table
+block 132+          file and directory data blocks
 ```
 
 Block numbering follows normal ext2 rules:
 
 ```text
 absolute LBA = ext2_lba + block * 8
-block 36     = first allocatable data block
+block 132    = first allocatable data block
 ```
 
-This layout must match both:
-- `tools/mkext2.c`
-- `src/drivers/ext2.c`
-
-Any change to one without the other breaks file lookup and can make the kernel
-reject an otherwise valid image as unsupported geometry.
+The driver reads the geometry from the superblock and group descriptors. It
+accepts 4 KiB blocks, 128-byte inodes and at most the features `filetype`,
+`meta_bg`, `sparse_super`, `large_file` and `has_journal`. It rejects anything
+else as unsupported geometry. The BIOS preload in `loader2.asm` still expects
+the block bitmap in block 2.
 
 ## Seeded manual pages
 
@@ -186,11 +185,51 @@ on `SYS_FSYNC`, on rename, and before halt and reboot.
 The USB driver keeps the 32 most recently used 4 KiB blocks in memory. Writes
 reach the stick before they enter that cache.
 
-There is no journal. Losing power during a write can leave blocks marked used
-that no file owns, or totals that lag; `e2fsck` repairs both. To replace a file
-safely, write a complete copy under another name, `fsync` it, and rename it over
-the original, as the editors do. Rename replaces an existing file with a single
-directory-block write.
+On a disk with a journal, changed metadata waits in memory instead. The next
+`ext2_sync()` commits it, or the reaper task does after five seconds. File data
+goes straight to its blocks first. A commit writes the changed metadata blocks
+and a commit block to the journal. Metadata goes to its real place later, in one
+batch: when half the journal is used, when a journaled block has been freed, and
+at halt or reboot. After a power cut, mounting replays the complete commits, so
+the volume is exactly as the last one left it. All changes made by one call are
+in the same commit, unless one call changes more than 128 metadata blocks.
+
+Three limits:
+
+- Overwriting existing bytes in a file is not covered. A power cut can leave a
+  mixture. To replace a file safely, write a complete copy under another name,
+  `fsync` it and rename it over the original, as the editors do.
+- When a nearly full volume has no room for the old and new copy of a file that
+  is being rewritten, the old one is given up first.
+- Without a journal, losing power can leave blocks marked used that no file
+  owns, or totals that lag. `e2fsck` repairs both.
+
+If writing in place keeps failing after a commit, the volume refuses further
+changes until restart. The commit is safe in the journal and is replayed then.
+
+The journal is ext3's, in inode 8, 4 MiB long. Linux can mount the volume as
+ext3, and `e2fsck` can replay and check it. SmallOS cannot replay a journal that
+Linux left with revoke records or newer features. It refuses the volume and
+leaves it for `e2fsck`.
+
+## Growing
+
+The seed image is small, has one block group and no journal. When the partition
+is larger, the first change to the volume adds the journal, which writes 4 MiB.
+After that, whenever less than 16 MiB is free, the driver first extends the last
+group to its full 128 MiB and then adds further groups, one at a time. Each step
+is a commit of its own. Past 128 groups (16 GiB) it uses the `meta_bg` layout.
+`statfs` and `sys_fsinfo` count the space still to be added as free.
+
+A volume that has no room to grow gets a journal only if 16 MiB stays free. A
+RAM copy never gets one. `make EXT2_ROOM_MB=1000 ...` adds empty space after the
+filesystem in the image, and so does making partition 2 larger with a
+partitioning tool. A volume that has grown no longer fits the BIOS RAM fallback.
+
+`make ext2-unit` runs the driver on the build computer. It cuts the power after
+each write, with the writes since the last flush kept, lost or mixed, and checks
+the result against a model and `e2fsck`. It needs `e2fsck` and 32-bit host
+libraries, and is skipped without them.
 
 ext2 keeps scratch state in driver globals, so every call runs between
 `ext2_lock()` and `ext2_unlock()`. The lock keeps interrupts off and claims the
@@ -414,7 +453,7 @@ Small fd reads can currently use a page-backed cache up to:
 That fd cache is page-backed, not one contiguous kernel buffer. Larger fd reads
 stream from ext2 blocks directly. Fd writes no longer require caching the
 whole file; practical write size is bounded by ext2 free space and the current
-31 MB safety limit for this 32 MB test volume.
+limit of 1 GiB per file.
 
 ## Empty files
 
@@ -445,11 +484,11 @@ The ext2 write path is intentionally narrow:
 
 At runtime, the kernel:
 
-1. reads block and inode bitmaps into temporary working buffers
+1. reads the bitmaps of the block group it needs into working buffers
 2. resolves the destination entry or finds a free slot in the target parent
 3. allocates additional data or pointer blocks only when the write extends the file
 4. writes full blocks directly and patches partial blocks in place
-5. commits changed bitmaps, inodes, directory blocks, and file blocks
+5. commits changed bitmaps, inodes and directory blocks after the file blocks
 
 This small VFS boundary is enough for compiler-style tools to emit generated artifacts such as `/var/tmp/compiler.out` without exposing ext2 details to every syscall path.
 It is also enough for SmallOS-hosted compiler binaries to create temp files, rename outputs into place, and inspect candidate paths before writing. The next filesystem rewrite can grow this boundary into mount-style backends without pushing that complexity back into the syscall layer.

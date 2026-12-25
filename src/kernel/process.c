@@ -3275,7 +3275,7 @@ int process_fd_flush(fd_entry_t* ent) {
     return ent->ops->flush(ent);
 }
 
-/* Write back every open file, then commit the volume. For halt and reboot. */
+/* Write back every open file, then close the volume. For halt and reboot. */
 int process_sync_files(void) {
     int ok = 1;
 
@@ -3288,7 +3288,7 @@ int process_sync_files(void) {
             if (!process_fd_flush(ent)) ok = 0;
         }
     }
-    return vfs_sync() && ok;
+    return vfs_close_volume() && ok;
 }
 
 int process_fd_set_flags(fd_entry_t* ent, unsigned int flags) {
@@ -4400,7 +4400,8 @@ int process_wait_restore_foreground(process_t* proc, process_t* restore_proc) {
  *
  * On every wakeup it calls sched_reap_zombies() to destroy any processes
  * that exited without an explicit waiter (e.g. background launches or SYS_EXEC
- * children).  After each scan it halts until the next timer interrupt
+ * children), and commits file changes that have waited long enough.
+ * After each scan it halts until the next timer interrupt
  * wakes it, keeping CPU overhead near zero.
  */
 static void reaper_task_main(void) {
@@ -4408,6 +4409,7 @@ static void reaper_task_main(void) {
         process_t* current;
 
         sched_reap_zombies();
+        vfs_sync_if_due();
         current = sched_current();
         if (current) {
             current->sleep_until = timer_get_ticks() + SMALLOS_TIMER_HZ;
