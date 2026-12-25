@@ -556,6 +556,7 @@ load_ramdisk:
     pop ebx
     call enter_unreal
     call copy_ramdisk_chunk
+    sti
 
 .read_done:
     add eax, ecx
@@ -571,6 +572,7 @@ load_ramdisk:
 
     call enter_unreal
     call zero_ramdisk_tail
+    sti
 
     mov eax, [RAMDISK_SECTORS]
     shl eax, 9
@@ -636,6 +638,7 @@ probe_high_ramdisk_read:
     mov byte [DISK_HIGH_READ_ENABLED], 1
 
 .done:
+    sti
     popa
     ret
 
@@ -811,6 +814,9 @@ copy_kernel_bounce_chunk:
     ret
 
 enter_unreal:
+    ; Keep interrupts masked through the caller's flat memory access.
+    ; BIOS and iPXE IRQ handlers can reload ES in real mode, changing
+    ; its base from zero to DATA_SEG * 16 during a bounce-buffer copy.
     cli
     push eax
     push ax
@@ -832,7 +838,6 @@ enter_unreal:
 
     pop ax
     pop eax
-    sti
     ret
 
 disk_error:
