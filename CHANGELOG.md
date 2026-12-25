@@ -16,7 +16,8 @@ wrappers in `src/user/posix`.
   * Filesystem operations hold the volume from start to finish, so the USB input service cannot run in the middle of one.
   * The stick search waits out port resets and retries, which fixes boots that occasionally reported no storage.
   * Added a write-through block cache for USB reads.
-  * Editor saves write a temporary file and rename it over the original. Renaming onto an existing file now replaces it.
+  * Editor saves write a temporary file and rename it over the original. Renaming onto an existing file now replaces it, and both names stay safe to remove if power fails midway.
+  * A `close` that cannot write its data returns an error and still releases the descriptor.
   * Rename, unlink, rmdir, chmod, chown, utimes, link, symlink, and mknod now return an error when the volume refuses the change; they could report success.
   * `mkext2` images pass `e2fsck -fn` without findings.
 * **Event-driven GUI toolkit and windowed editor** (`src/user/gui/*`, `src/user/editor_model.*`, `src/user/edit.c`, `src/kernel/process.c`, `tools/gui_unit.c`, `tools/gui_smoke.py`, `Makefile`, `docs/`)

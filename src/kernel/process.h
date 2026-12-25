@@ -269,7 +269,7 @@ int        process_fd_terminal_set_pgrp(fd_entry_t* ent, u32 pgid);
 int        process_fd_dup(process_t* proc, int oldfd, int minfd, unsigned int fd_flags);
 int        process_fd_dup2(process_t* proc, int oldfd, int newfd, unsigned int fd_flags, int reject_same);
 int        process_fd_dup_from(process_t* dst, int newfd, process_t* src, int oldfd, unsigned int fd_flags);
-void       process_fd_close(fd_entry_t* ent);
+int       process_fd_close(fd_entry_t* ent);
 int        process_fd_read(fd_entry_t* ent, char* buf, unsigned int len);
 int        process_fd_read_raw(fd_entry_t* ent, char* buf, unsigned int len);
 int        process_fd_write(fd_entry_t* ent, const char* buf, unsigned int len);

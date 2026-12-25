@@ -908,10 +908,8 @@ int sys_close_impl(int fd) {
     if (!proc) return -EINVAL;
     fd_entry_t* ent = process_fd_get(proc, fd);
     if (!ent) return -EBADF;
-    if (ent->writable && !process_fd_flush(ent)) return -EIO;
-
-    process_fd_close(ent);
-    return 0;
+    /* A failed close still releases the descriptor, so a retry cannot leak it. */
+    return process_fd_close(ent) ? 0 : -EIO;
 }
 
 int sys_open_write_impl(const char* name) {

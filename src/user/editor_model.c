@@ -290,14 +290,20 @@ int editor_model_save(editor_model_t* model) {
     int saved;
 
     if (!model || !model->path[0]) return 0;
-    exists = sys_lstat_full(model->path, &old) >= 0;
-    /* A rename would replace a link, or split a file from its other names. */
-    if ((!exists || ((old.mode & EDITOR_MODE_TYPE) == EDITOR_MODE_FILE && old.nlink == 1u)) &&
-        str_len(model->path) + sizeof(EDITOR_SAVE_SUFFIX) <= sizeof(temp)) {
+    if (str_len(model->path) + sizeof(EDITOR_SAVE_SUFFIX) <= sizeof(temp)) {
         copy_string(temp, model->path, sizeof(temp));
         copy_string(temp + str_len(temp), EDITOR_SAVE_SUFFIX, sizeof(EDITOR_SAVE_SUFFIX));
+        /* After a power cut this can be a second name for the document, so
+         * remove it. Reusing it would truncate the document too. */
+        (void)sys_unlink(temp);
+    } else {
+        temp[0] = '\0';
+    }
+    exists = sys_lstat_full(model->path, &old) >= 0;
+    /* A rename would replace a link, or split a file from its other names. */
+    if (temp[0] && (!exists || ((old.mode & EDITOR_MODE_TYPE) == EDITOR_MODE_FILE && old.nlink == 1u))) {
         fd = sys_open_mode(temp,
-            SYS_OPEN_MODE_WRITE | SYS_OPEN_MODE_CREATE | SYS_OPEN_MODE_TRUNC);
+            SYS_OPEN_MODE_WRITE | SYS_OPEN_MODE_CREATE | SYS_OPEN_MODE_EXCL);
     }
     if (fd < 0) {
         saved = save_in_place(model);

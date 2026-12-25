@@ -2753,6 +2753,20 @@ static int dir_is_within(u32 ino, u32 top) {
     return 1;
 }
 
+/*
+ * While a file moves, both names lead to it and its link count is one higher.
+ * If the move stops there, removing either name leaves the other intact. The
+ * count must stay raised if the new name was written after all.
+ */
+static void move_drop_spare_link(const create_path_t* dst, u32 ino) {
+    ext2_inode_t parent;
+    u32 found = 0;
+
+    if (!read_inode(dst->parent_ino, &parent)) return;
+    if (dir_find_entry(dst->parent_ino, &parent, dst->leaf, &found, 0) && found == ino) return;
+    (void)adjust_links(ino, -1);
+}
+
 int ext2_move(const char* src, const char* dst) {
     if (!s_initialised) return 0;
     if (ext2_read_only()) return 0;
@@ -2787,11 +2801,20 @@ int ext2_move(const char* src, const char* dst) {
         if (old_ino == ino) return 1;
         if (is_dir || !read_inode(old_ino, &old) || inode_is_dir(&old)) return 0;
         /* The name always leads to a whole file, old or new. */
-        return dir_set_entry(&dst_create.parent, dst_create.leaf, ino, type) &&
-               dir_remove_entry(src_path.parent_ino, &src_path.parent, src_path.leaf) &&
+        if (!adjust_links(ino, 1)) return 0;
+        if (!dir_set_entry(&dst_create.parent, dst_create.leaf, ino, type)) {
+            move_drop_spare_link(&dst_create, ino);
+            return 0;
+        }
+        return dir_remove_entry(src_path.parent_ino, &src_path.parent, src_path.leaf) &&
+               adjust_links(ino, -1) &&
                release_file_link(old_ino, &old);
     }
-    if (!dir_add_entry(dst_create.parent_ino, &dst_create.parent, dst_create.leaf, ino, type)) return 0;
+    if (!is_dir && !adjust_links(ino, 1)) return 0;
+    if (!dir_add_entry(dst_create.parent_ino, &dst_create.parent, dst_create.leaf, ino, type)) {
+        if (!is_dir) move_drop_spare_link(&dst_create, ino);
+        return 0;
+    }
     if (new_parent) {
         /* The add may have changed the inode if one path is inside the other. */
         if (!read_inode(src_path.parent_ino, &src_path.parent)) return 0;
@@ -2799,7 +2822,8 @@ int ext2_move(const char* src, const char* dst) {
         src_path.parent = dst_create.parent;
     }
     if (!dir_remove_entry(src_path.parent_ino, &src_path.parent, src_path.leaf)) return 0;
-    if (is_dir && new_parent) {
+    if (!is_dir) return adjust_links(ino, -1);
+    if (new_parent) {
         return dir_set_entry(&moved, "..", dst_create.parent_ino, EXT2_FT_DIR) &&
                adjust_links(dst_create.parent_ino, 1) &&
                adjust_links(src_path.parent_ino, -1);

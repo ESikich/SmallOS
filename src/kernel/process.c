@@ -1906,19 +1906,20 @@ int process_fd_dup_from(process_t* dst, int newfd, process_t* src, int oldfd, un
     return newfd;
 }
 
-void process_fd_close(fd_entry_t* ent) {
-    if (!ent) return;
+/* Always releases the entry. Returns 0 if its data could not be written. */
+int process_fd_close(fd_entry_t* ent) {
+    int ok;
 
-    if (ent->writable) {
-        (void)process_fd_flush(ent);
-    }
+    if (!ent) return 1;
+    ok = !ent->writable || process_fd_flush(ent);
 
     if (ent->ops && ent->ops->close) {
         ent->ops->close(ent);
-        return;
+        return ok;
     }
 
     k_memset(ent, 0, sizeof(*ent));
+    return ok;
 }
 
 static int process_handle_socket_read(fd_entry_t* ent, char* buf, unsigned int len) {
