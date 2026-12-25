@@ -76,6 +76,7 @@ unsigned int usb_mouse_poll(unsigned int seconds);
 unsigned int usb_mouse_poll_port(unsigned int seconds, unsigned int one_based_port);
 void usb_debug_snapshot(usb_debug_state_t* out);
 int usb_find_mass_storage(usb_mass_device_t* out);
+int usb_find_only_mass_storage(usb_mass_device_t* out);
 int usb_bulk_in(usb_mass_device_t* dev, void* data, unsigned int len, unsigned int* out_len);
 int usb_bulk_out(usb_mass_device_t* dev, const void* data, unsigned int len);
 int usb_bulk_stalled(const usb_mass_device_t* dev);
