@@ -1,5 +1,6 @@
 #include "syscall_internal.h"
 #include "system.h"
+#include "process.h"
 #include "uapi_errno.h"
 
 void syscall_handler_main(syscall_regs_t* regs) {
@@ -101,11 +102,13 @@ void syscall_handler_main(syscall_regs_t* regs) {
         }
 
         case SYS_HALT:
+            (void)process_sync_files();
             system_halt();
             regs->eax = 0;
             break;
 
         case SYS_REBOOT:
+            (void)process_sync_files();
             system_reboot();
             regs->eax = 0;
             break;

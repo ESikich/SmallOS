@@ -1264,7 +1264,7 @@ qemu-image: image
 img: image
 
 usb-image usb-vbe-image run-usb-storage-fallback run-headless-usb-storage-fallback usb-ramdisk-fallback-smoke: BOOT_RAMDISK_FALLBACK=always
-run-usb-storage run-headless-usb-storage usb-storage-smoke: BOOT_RAMDISK_FALLBACK=never
+run-usb-storage run-headless-usb-storage usb-storage-smoke usb-storage-write-smoke: BOOT_RAMDISK_FALLBACK=never
 
 usb-image: image
 	@cp "$(IMG_FILE)" "$(USB_IMG_FILE)"
@@ -1356,7 +1356,7 @@ QEMU_USB_STORAGE_FLAGS=-drive if=none,id=stick,format=raw,file=$(IMG_FILE) \
           -serial file:$(SERIAL_LOG) \
           $(QEMU_NETFLAGS)
 
-.PHONY: all image img artifacts dirs deps fractint-source wolf3d-shareware-data wolf3d-source-probe check-third-party dyn-size-report dynamic-link-check dyn-reloc-inventory dynlink-negative-smoke run run-gtk run-sdl run-tap run-headless run-headless-tap run-usb-storage run-headless-usb-storage run-usb-storage-fallback run-headless-usb-storage-fallback usb-storage-smoke usb-ramdisk-fallback-smoke gui-unit test framebuffer-smoke vga-smoke gui-smoke display-smoke display-smoke-one socket-eof-smoke socket-parallel-smoke ftp-smoke ftp-loop-smoke cserve-smoke busybox-net-smoke tinyssh-smoke smoke smoke-reboot smoke-halt clean boot-layout-check image-layout-check qemu-image usb-image usb-vbe-image vmdk esxi-vmdk esxi-vmdk-build esxi-deploy esxi-serial-log esxi-smoke verify verify-display verify-network verify-full reset-disk tinycc-host tinycc-host-clean tinycc-smalos busybox-smalos binutils-smalos tinyssh-smalos FORCE
+.PHONY: all image img artifacts dirs deps fractint-source wolf3d-shareware-data wolf3d-source-probe check-third-party dyn-size-report dynamic-link-check dyn-reloc-inventory dynlink-negative-smoke run run-gtk run-sdl run-tap run-headless run-headless-tap run-usb-storage run-headless-usb-storage run-usb-storage-fallback run-headless-usb-storage-fallback usb-storage-smoke usb-storage-write-smoke usb-ramdisk-fallback-smoke gui-unit test framebuffer-smoke vga-smoke gui-smoke display-smoke display-smoke-one socket-eof-smoke socket-parallel-smoke ftp-smoke ftp-loop-smoke cserve-smoke busybox-net-smoke tinyssh-smoke smoke smoke-reboot smoke-halt clean boot-layout-check image-layout-check qemu-image usb-image usb-vbe-image vmdk esxi-vmdk esxi-vmdk-build esxi-deploy esxi-serial-log esxi-smoke verify verify-display verify-network verify-full reset-disk tinycc-host tinycc-host-clean tinycc-smalos busybox-smalos binutils-smalos tinyssh-smalos FORCE
 
 gui-unit: | dirs
 	@! grep -Eq 'gfx_open|SYS_INPUT|draw_desktop|compose|modal|gui_wm_' src/user/gui/app.c
@@ -1419,6 +1419,15 @@ usb-storage-smoke:
 		--monitor $(MONITOR_SOCK) \
 		--serial $(SERIAL_LOG) \
 		--pidfile $(PIDFILE) \
+		--timeout $(SMOKE_TIMEOUT)
+
+# Runs its own guests on copies of the image, including a write-protected stick
+# and one whose writes fail.
+usb-storage-write-smoke:
+	$(MAKE) reset-disk image-layout-check SERIAL_CONSOLE=1 BOOT_RAMDISK_FALLBACK=never
+	$(PYTHON3) tools/usb_storage_write_smoke.py \
+		--image $(IMG_FILE) \
+		--qemu $(QEMU) \
 		--timeout $(SMOKE_TIMEOUT)
 
 usb-ramdisk-fallback-smoke:

@@ -780,10 +780,9 @@ static void boot_mount_ext2(int ata_ready) {
             if (ext2_init()) {
                 __asm__ __volatile__("cli");
                 boot_pic_timer_only_end(pic_masks);
-                if (usb_dev->read_only) {
-                    boot_puts(ext2_is_read_only() ? "usb: storage read-only\n" :
-                              "usb: session writes stay in RAM\n");
-                }
+                boot_puts(ext2_is_read_only() ? "usb: storage write-protected\n" :
+                          ext2_block_device() ? "usb: storage read/write\n" :
+                          "usb: session writes stay in RAM\n");
                 boot_splash_pass("ext2: volume mounted from USB");
                 return;
             }
@@ -803,6 +802,7 @@ static void boot_mount_ext2(int ata_ready) {
         } else {
             boot_splash_warn("ata: unavailable, using boot ramdisk");
         }
+        boot_splash_warn("storage: running from RAM, changes are lost at power off");
         boot_splash_pass("storage: boot ramdisk fallback");
         boot_splash_expect(ext2_init(),
                            "ext2: volume mounted",

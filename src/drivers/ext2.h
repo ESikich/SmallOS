@@ -55,6 +55,11 @@ typedef struct {
 
 int ext2_init(void);
 int ext2_is_read_only(void);
+unsigned int ext2_lock(void);
+void ext2_unlock(unsigned int flags);
+int ext2_lock_busy(void);
+void ext2_wait_idle(void);
+int ext2_sync(void);
 block_device_t* ext2_block_device(void);
 void ext2_use_block_device(block_device_t* dev);
 void ext2_use_boot_ramdisk(int enable);

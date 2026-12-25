@@ -201,14 +201,15 @@ reports no LBA extensions.
 The protected-mode kernel now has three storage choices:
 
 * writable ATA via the generic block-device wrapper
-* read-only USB mass storage through OHCI + Bulk-Only Transport + SCSI READ(10)
+* read/write USB mass storage through OHCI + Bulk-Only Transport + SCSI READ(10)/WRITE(10)
 * the loader2 RAM fallback
 
 The mount order is ATA first, USB storage second, and boot RAM fallback last.
 QEMU and VMware IDE-style boots keep the writable ATA path. Real USB boots can
-mount the same on-stick ext2 volume through `usb0`; writes are disabled on that
-path until USB storage write support exists. The RAM fallback remains useful
-when protected-mode storage cannot validate the disk.
+mount the same on-stick ext2 volume through `usb0` and write to it. The boot log
+says `usb: storage read/write`, or `write-protected` if the device reports that.
+The RAM fallback remains useful when protected-mode storage cannot validate the
+disk, but it loses every change at power off and the boot log warns about that.
 
 `BOOT_RAMDISK_FALLBACK=never` is the default. `always` / `1` forces the preload
 path, and `auto` preloads only when EDD does not identify the boot drive as USB
@@ -432,7 +433,7 @@ The ext2 partition start LBA cannot be a compile-time constant in `ext2.c` witho
 1. The Makefile discovers source-owned layout constants from `boot.asm` and `loader2.asm`
 2. `mkimage` computes `kernel_lba = 1 + loader2_sectors` and then `ext2_lba = kernel_lba + kernel_sectors` during final image assembly
 3. `mkimage` writes the kernel and ext2 spans into the MBR partition table entries declared by `MBR_PARTITION_TABLE_OFFSET` and `MBR_PARTITION_ENTRY_SIZE` in `boot.asm`
-4. At runtime, `ext2_init()` reads sector 0 through the selected block device and extracts the partition metadata; the kernel tries writable ATA first, read-only USB storage second, and the loader2-published RAM fallback last
+4. At runtime, `ext2_init()` reads sector 0 through the selected block device and extracts the partition metadata; the kernel tries writable ATA first, USB storage second, and the loader2-published RAM fallback last
 
 The partition table lives in the declared boot-sector padding area before the `0x55AA` signature and is safe to overwrite.
 
@@ -593,8 +594,7 @@ Cons: the image builder and consumers need to agree on partition-table offsets a
 ## Storage Preference
 
 Programs are loaded from the mounted ext2 partition at runtime. The kernel
-tries ATA first because it is writable, then USB mass storage as a read-only
-block device, then the loader2-published RAM fallback. With the default
+tries ATA first, then USB mass storage, then the loader2-published RAM fallback. With the default
 `BOOT_RAMDISK_FALLBACK=never` policy, normal VM/IDE boots skip that preload
 entirely. `BOOT_RAMDISK_FALLBACK=auto` preloads only when EDD does not identify
 the boot drive as USB or ATA. USB image targets and `usb-ramdisk-fallback-smoke`

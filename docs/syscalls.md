@@ -282,7 +282,7 @@ in a `hlt` loop until the wake condition is met.
 int sys_writefile(const char* name, const char* buf, uint32_t len);
 ```
 
-Creates or overwrites a root-directory ext2 file in one shot. Returns `0` on success or a negative errno on failure, including when the active ext2 source is read-only USB storage.
+Creates or overwrites a root-directory ext2 file in one shot. Returns `0` on success or a negative errno on failure, including when the active ext2 source is write-protected USB storage.
 
 This is the root-only persistence primitive for generated artifacts such as compiler output, assembly listings, or other build products. The kernel validates both the filename and the byte range before calling into the VFS root-write wrapper.
 
@@ -316,7 +316,7 @@ Requests a machine reboot through the kernel system path. Used by the
 int sys_writefile_path(const char* path, const char* buf, uint32_t len);
 ```
 
-Creates or overwrites an ext2 file at an arbitrary path. Returns `0` on success or a negative errno on failure, including when the active ext2 source is read-only USB storage.
+Creates or overwrites an ext2 file at an arbitrary path. Returns `0` on success or a negative errno on failure, including when the active ext2 source is write-protected USB storage.
 
 This is the preferred persistence primitive for build tools and compilers because it can emit directly into nested writable directories such as `/var/tmp/WORK/` or `/var/tmp/generated/`. The kernel validates both the path and the byte range before calling into the VFS path-write wrapper.
 
@@ -344,7 +344,7 @@ Legacy shorthand for `SYS_OPEN_MODE_WRITE | SYS_OPEN_MODE_CREATE |
 SYS_OPEN_MODE_TRUNC`. Opens an ext2 file for streaming write/truncate and
 returns a writable file-backed handle. New runtime code should prefer
 `SYS_OPEN_MODE` so read/write/append/truncate intent is explicit. This fails
-through the normal negative-errno path when ext2 is mounted from read-only USB
+through the normal negative-errno path when ext2 is mounted from write-protected USB
 storage.
 
 ---
@@ -667,7 +667,7 @@ create, and append opens without forcing every write-capable path to truncate.
 Writable file handles stream writes through ext2 at the descriptor offset.
 Partial-sector writes preserve surrounding bytes, append starts at the current
 file size, and seek-past-EOF writes zero-fill the gap. Write-capable opens fail
-when the current ext2 mount is read-only USB storage.
+when the current ext2 mount is write-protected USB storage.
 
 ---
 
@@ -707,9 +707,9 @@ normalized path recorded on an open directory descriptor.
 int sys_fsync(int fd);
 ```
 
-Flushes a writable descriptor. Current streaming ext2 writes are committed as
-the write calls run, so this is mostly a stdio contract hook: writable file
-streams call it from `fflush()`, and non-writable handles return success.
+Writes a dirty file back, updates the volume's free-space totals, and commits the
+device's write cache. Returns `-EIO` if any step fails. Writable file streams
+call it from `fflush()`, and non-writable handles return success.
 
 ---
 

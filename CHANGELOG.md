@@ -11,6 +11,14 @@ wrappers in `src/user/posix`.
 
 ### Changed
 
+* **Writable USB boot volume** (`src/drivers/{usb,usb_storage,ext2,block}.c`, `src/kernel/{vfs,process,scheduler,syscall,syscall_fs}.c`, `src/user/{cp,editor_model}.c`, `tools/mkext2.c`, `tools/usb_storage_write_smoke.py`)
+  * A system booted from an OHCI USB stick now mounts `usb0` read/write: SCSI WRITE(10) with retries and Bulk-Only recovery, write-protect detection, and SYNCHRONIZE CACHE on `fsync`, rename, halt, and reboot.
+  * Filesystem operations hold the volume from start to finish, so the USB input service cannot run in the middle of one.
+  * The stick search waits out port resets and retries, which fixes boots that occasionally reported no storage.
+  * Added a write-through block cache for USB reads.
+  * Editor saves write a temporary file and rename it over the original. Renaming onto an existing file now replaces it.
+  * Rename, unlink, rmdir, chmod, chown, utimes, link, symlink, and mknod now return an error when the volume refuses the change; they could report success.
+  * `mkext2` images pass `e2fsck -fn` without findings.
 * **Event-driven GUI toolkit and windowed editor** (`src/user/gui/*`, `src/user/editor_model.*`, `src/user/edit.c`, `src/kernel/process.c`, `tools/gui_unit.c`, `tools/gui_smoke.py`, `Makefile`, `docs/`)
   * Replaced the top strip with a responsive bottom taskbar, registry-generated keyboard-accessible Start menu, paged window buttons, realtime clock/free-memory status, minimize/maximize controls, Alt+Tab, snapping, and a visible eight-window-limit notification.
   * Unified built-in applications under one descriptor registry and opaque window handles with `gui_app_context_t` services. Files, Editor, System, Config, About, Viewer, Tasks, and Network now build as application modules instead of living in the desktop event loop.

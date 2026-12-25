@@ -254,12 +254,11 @@ int editor_model_load(editor_model_t* model) {
     return 1;
 }
 
-int editor_model_save(editor_model_t* model) {
-    int fd;
-    if (!model || !model->path[0]) return 0;
-    fd = sys_open_mode(model->path,
-        SYS_OPEN_MODE_WRITE | SYS_OPEN_MODE_CREATE | SYS_OPEN_MODE_TRUNC);
-    if (fd < 0) return 0;
+#define EDITOR_SAVE_SUFFIX ".edit-tmp"
+#define EDITOR_MODE_TYPE   0170000u
+#define EDITOR_MODE_FILE   0100000u
+
+static int write_lines(editor_model_t* model, int fd) {
     for (uint32_t i = 0; i < model->count; i++) {
         uint32_t len = str_len(model->lines[i]);
         if ((len && sys_writefd(fd, model->lines[i], len) != (int)len) ||
@@ -270,6 +269,47 @@ int editor_model_save(editor_model_t* model) {
     }
     if (sys_fsync(fd) < 0) { sys_close(fd); return 0; }
     sys_close(fd);
-    model->dirty = 0;
     return 1;
+}
+
+static int save_in_place(editor_model_t* model) {
+    int fd = sys_open_mode(model->path,
+        SYS_OPEN_MODE_WRITE | SYS_OPEN_MODE_CREATE | SYS_OPEN_MODE_TRUNC);
+    return fd >= 0 && write_lines(model, fd);
+}
+
+/*
+ * Write a finished copy beside the document, then rename it over the old one,
+ * so losing power or running out of space never costs the previous version.
+ */
+int editor_model_save(editor_model_t* model) {
+    char temp[EDITOR_PATH_MAX];
+    sys_stat_info_t old;
+    int exists;
+    int fd = -1;
+    int saved;
+
+    if (!model || !model->path[0]) return 0;
+    exists = sys_lstat_full(model->path, &old) >= 0;
+    /* A rename would replace a link, or split a file from its other names. */
+    if ((!exists || ((old.mode & EDITOR_MODE_TYPE) == EDITOR_MODE_FILE && old.nlink == 1u)) &&
+        str_len(model->path) + sizeof(EDITOR_SAVE_SUFFIX) <= sizeof(temp)) {
+        copy_string(temp, model->path, sizeof(temp));
+        copy_string(temp + str_len(temp), EDITOR_SAVE_SUFFIX, sizeof(EDITOR_SAVE_SUFFIX));
+        fd = sys_open_mode(temp,
+            SYS_OPEN_MODE_WRITE | SYS_OPEN_MODE_CREATE | SYS_OPEN_MODE_TRUNC);
+    }
+    if (fd < 0) {
+        saved = save_in_place(model);
+    } else {
+        saved = write_lines(model, fd);
+        if (saved && exists) {
+            (void)sys_chown(temp, old.uid, old.gid);
+            saved = sys_chmod(temp, old.mode & 07777u) >= 0;
+        }
+        if (saved) saved = sys_rename(temp, model->path) >= 0;
+        if (!saved) (void)sys_unlink(temp);
+    }
+    if (saved) model->dirty = 0;
+    return saved;
 }

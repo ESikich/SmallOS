@@ -94,7 +94,11 @@ void _start(int argc, char** argv) {
     }
 
     close(in);
-    close(out);
+    /* The data reaches the disk here, so this is where a full disk shows. */
+    if (close(out) < 0) {
+        fputs("cp: failed\n", stderr);
+        exit(1);
+    }
 
     printf("cp: %s -> %s\n", argv[1], argv[2]);
     exit(0);

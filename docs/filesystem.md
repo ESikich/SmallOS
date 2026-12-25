@@ -161,7 +161,8 @@ At runtime on sector-backed disks:
 When ATA is unavailable, or when ATA resets successfully but ext2 cannot be
 mounted from sector 0, the kernel tries USB mass storage through the generic
 block-device interface. The USB path exposes the first supported OHCI
-Bulk-Only Transport device as `usb0` and mounts it read-only. If USB storage
+Bulk-Only Transport device as `usb0`. It is read/write unless the device reports
+write protection. If USB storage
 also fails, the kernel retries with the loader2-published boot RAM fallback when
 one exists. The RAM-backed path is for marginal storage hardware and non-USB
 BIOS disks; it accepts in-memory writes, but those writes are not persisted back
@@ -173,6 +174,32 @@ The USB image and explicit fallback targets force `BOOT_RAMDISK_FALLBACK=always`
 so real USB images still have a BIOS-stage preload option when protected-mode
 USB storage cannot validate ext2 on a specific controller. The direct QEMU USB
 storage run/smoke targets keep the preload disabled to exercise `usb0`.
+
+## Writes, commits and locking
+
+Block writes go straight to the device; there is no delayed write-back below the
+per-file cache in the VFS. `ext2_sync()` then refreshes the free-space totals in
+the superblock and group descriptor and asks the device to commit its own cache
+(SCSI SYNCHRONIZE CACHE(10) on USB). It runs after a dirty file is written back,
+on `SYS_FSYNC`, on rename, and before halt and reboot.
+
+The USB driver keeps the 32 most recently used 4 KiB blocks in memory. Writes
+reach the stick before they enter that cache.
+
+There is no journal. Losing power during a write can leave blocks marked used
+that no file owns, or totals that lag; `e2fsck` repairs both. To replace a file
+safely, write a complete copy under another name, `fsync` it, and rename it over
+the original, as the editors do. Rename replaces an existing file with a single
+directory-block write.
+
+ext2 keeps scratch state in driver globals, so every call runs between
+`ext2_lock()` and `ext2_unlock()`. The lock keeps interrupts off and claims the
+block device up front. For USB that means waiting for the HID service *before*
+any shared state is touched. Input and timer ticks pause while one call runs.
+USB transfer timeouts use the controller's frame counter for the same reason.
+
+Images built with `WYSE_USB_SESSION` keep all writes in RAM and never write to
+the stick.
 
 If the partition entry is missing or malformed, `ext2_init()` prints:
 

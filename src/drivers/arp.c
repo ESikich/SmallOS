@@ -141,6 +141,7 @@ static void arp_log_append_ip(char* buf, unsigned int cap, unsigned int* pos, u3
 static void arp_log_reply(u32 remote_ip) {
     char line[48];
     unsigned int pos = 0;
+    unsigned int flags;
     u32 size = 0;
 
     if (ext2_is_read_only()) return;
@@ -149,8 +150,10 @@ static void arp_log_reply(u32 remote_ip) {
     arp_log_append_ip(line, sizeof(line), &pos, remote_ip);
     arp_log_append_char(line, sizeof(line), &pos, '\n');
 
+    flags = ext2_lock();
     (void)ext2_stat(ARP_LOG_PATH, &size);
     (void)ext2_write_at_path(ARP_LOG_PATH, size, (const u8*)line, pos, &size, 1);
+    ext2_unlock(flags);
 }
 
 static void arp_wait(void) {

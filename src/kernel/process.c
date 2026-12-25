@@ -3274,6 +3274,22 @@ int process_fd_flush(fd_entry_t* ent) {
     return ent->ops->flush(ent);
 }
 
+/* Write back every open file, then commit the volume. For halt and reboot. */
+int process_sync_files(void) {
+    int ok = 1;
+
+    for (unsigned int i = 0; s_process_registry && i < s_process_registry_capacity; i++) {
+        process_t* proc = s_process_registry[i];
+        if (!process_fd_table_is_valid(proc)) continue;
+        for (unsigned int fd = 0; fd < proc->fd_capacity; fd++) {
+            fd_entry_t* ent = &proc->fds[fd];
+            if (!ent->valid || ent->kind != PROCESS_HANDLE_KIND_FILE) continue;
+            if (!process_fd_flush(ent)) ok = 0;
+        }
+    }
+    return vfs_sync() && ok;
+}
+
 int process_fd_set_flags(fd_entry_t* ent, unsigned int flags) {
     if (!ent || !ent->valid) return -EBADF;
     ent->flags = flags & SYS_FD_FLAG_NONBLOCK;
@@ -3382,6 +3398,9 @@ int process_wait_pid(process_t* parent,
     if (!child) return -ECHILD;
 
     while (1) {
+        /* Destroying the child may flush its files. Wait for the volume first,
+         * so the child cannot be reaped twice while this task sleeps. */
+        ext2_wait_idle();
         child = process_find_zombie_child(parent, pid);
         if (child) {
             int child_pid = (int)child->pid;
@@ -3534,8 +3553,10 @@ int process_reap_unclaimed_zombies(void) {
     if (!s_process_registry) return 0;
 
     for (int i = (int)s_process_registry_capacity - 1; i >= 0; i--) {
-        process_t* proc = s_process_registry[i];
+        process_t* proc;
 
+        ext2_wait_idle();
+        proc = s_process_registry[i];
         if (!proc) continue;
         if (proc == current) continue;
         if (proc->state != PROCESS_STATE_ZOMBIE) continue;

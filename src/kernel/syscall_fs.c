@@ -1,3 +1,4 @@
+#include "ext2.h"
 #include "syscall_internal.h"
 #ifdef WYSE_ROM_VOLUME
 #include "rom-volume.h"
@@ -85,7 +86,6 @@ static int sys_utimens_kpath_impl(const char* kpath,
                                   int nofollow);
 
 static unsigned char s_sys_block_sector[512] __attribute__((aligned(16)));
-static volatile int s_sys_block_sector_locked = 0;
 
 static kernel_mount_t s_mounts[SYS_MOUNT_MAX] = {
     { 1u, 0u, "rootfs", "",     "ext2",     "rw", 0u, SYS_STATFS_EXT2_MAGIC, 0u },
@@ -1068,6 +1068,19 @@ int sys_open_mode_impl(const char* name, unsigned int mode) {
 }
 
 
+/* The errno for a change the volume refused. The path itself may be fine. */
+static int path_change_errno(const char* path) {
+    int rc = path_lookup_errno(path);
+    if (rc < 0) return rc;
+    return ext2_is_read_only() ? -EROFS : -EIO;
+}
+
+static int path_rmdir_errno(const char* path) {
+    int rc = path_change_errno(path);
+    if (rc != -EIO) return rc;
+    return vfs_is_dir(path) ? -ENOTEMPTY : -ENOTDIR;
+}
+
 int sys_mkdir_impl(const char* path, unsigned int mode) {
     char kpath[PROCESS_FD_NAME_MAX];
     int path_rc = copy_user_path_resolved(kpath, sizeof(kpath), path);
@@ -1114,7 +1127,7 @@ int sys_rmdir_impl(const char* path) {
     if (path_on_pseudo_mount(kpath)) return -EACCES;
     perm_rc = check_parent_permission(proc, kpath, SYS_PERM_W | SYS_PERM_X);
     if (perm_rc < 0) return perm_rc;
-    return vfs_rmdir(kpath) ? 0 : path_lookup_errno(kpath);
+    return vfs_rmdir(kpath) ? 0 : path_rmdir_errno(kpath);
 }
 
 static int virtual_dirent_at(const char* path,
@@ -1338,7 +1351,9 @@ int sys_fsync_impl(int fd) {
     fd_entry_t* ent = process_fd_get(proc, fd);
     if (!ent) return -EBADF;
     if (!ent->writable) return 0;
-    return process_fd_flush(ent) ? 0 : -EIO;
+    if (!process_fd_flush(ent)) return -EIO;
+    if (ent->kind != PROCESS_HANDLE_KIND_FILE) return 0;
+    return vfs_sync() ? 0 : -EIO;
 }
 
 int sys_unlink_impl(const char* path) {
@@ -1354,7 +1369,7 @@ int sys_unlink_impl(const char* path) {
     if (vfs_is_dir(kpath)) return -EISDIR;
     perm_rc = check_parent_permission(proc, kpath, SYS_PERM_W | SYS_PERM_X);
     if (perm_rc < 0) return perm_rc;
-    return vfs_unlink(kpath) ? 0 : path_lookup_errno(kpath);
+    return vfs_unlink(kpath) ? 0 : path_change_errno(kpath);
 }
 
 int sys_unlinkat_impl(int dirfd, const char* path, unsigned int flags) {
@@ -1371,14 +1386,14 @@ int sys_unlinkat_impl(int dirfd, const char* path, unsigned int flags) {
         if (path_on_pseudo_mount(kpath)) return -EACCES;
         perm_rc = check_parent_permission(proc, kpath, SYS_PERM_W | SYS_PERM_X);
         if (perm_rc < 0) return perm_rc;
-        return vfs_rmdir(kpath) ? 0 : path_lookup_errno(kpath);
+        return vfs_rmdir(kpath) ? 0 : path_rmdir_errno(kpath);
     }
     if (path_is_mount_target(kpath)) return -EBUSY;
     if (path_on_pseudo_mount(kpath)) return -EACCES;
     if (vfs_is_dir(kpath)) return -EISDIR;
     perm_rc = check_parent_permission(proc, kpath, SYS_PERM_W | SYS_PERM_X);
     if (perm_rc < 0) return perm_rc;
-    return vfs_unlink(kpath) ? 0 : path_lookup_errno(kpath);
+    return vfs_unlink(kpath) ? 0 : path_change_errno(kpath);
 }
 
 int sys_link_impl(const char* oldpath, const char* newpath) {
@@ -1401,7 +1416,7 @@ int sys_link_impl(const char* oldpath, const char* newpath) {
     if (vfs_is_dir(kold)) return -EPERM;
     if (vfs_link(kold, knew)) return 0;
     if (vfs_lstat_info(knew, &info)) return -EEXIST;
-    return path_lookup_errno(kold);
+    return path_change_errno(kold);
 }
 
 int sys_linkat_impl(int olddirfd,
@@ -1431,7 +1446,7 @@ int sys_linkat_impl(int olddirfd,
     if (vfs_is_dir(kold)) return -EPERM;
     if (vfs_link(kold, knew)) return 0;
     if (vfs_lstat_info(knew, &info)) return -EEXIST;
-    return path_lookup_errno(kold);
+    return path_change_errno(kold);
 }
 
 int sys_symlink_impl(const char* target, const char* linkpath) {
@@ -1454,7 +1469,7 @@ int sys_symlink_impl(const char* target, const char* linkpath) {
         sys_stat_info_t info;
         if (vfs_lstat_info(klink, &info)) return -EEXIST;
     }
-    return path_lookup_errno(klink);
+    return path_change_errno(klink);
 }
 
 int sys_symlinkat_impl(const char* target, int newdirfd, const char* linkpath) {
@@ -1479,7 +1494,7 @@ int sys_symlinkat_impl(const char* target, int newdirfd, const char* linkpath) {
         sys_stat_info_t info;
         if (vfs_lstat_info(klink, &info)) return -EEXIST;
     }
-    return path_lookup_errno(klink);
+    return path_change_errno(klink);
 }
 
 int sys_readlink_impl(const char* path, char* out, unsigned int out_size) {
@@ -1551,7 +1566,7 @@ int sys_rename_impl(const char* src, const char* dst) {
     if (perm_rc < 0) return perm_rc;
     perm_rc = check_parent_permission(proc, kdst, SYS_PERM_W | SYS_PERM_X);
     if (perm_rc < 0) return perm_rc;
-    return vfs_rename(ksrc, kdst) ? 0 : path_lookup_errno(ksrc);
+    return vfs_rename(ksrc, kdst) ? 0 : path_change_errno(ksrc);
 }
 
 int sys_renameat_impl(int olddirfd,
@@ -1576,7 +1591,7 @@ int sys_renameat_impl(int olddirfd,
     if (perm_rc < 0) return perm_rc;
     perm_rc = check_parent_permission(proc, kdst, SYS_PERM_W | SYS_PERM_X);
     if (perm_rc < 0) return perm_rc;
-    return vfs_rename(ksrc, kdst) ? 0 : path_lookup_errno(ksrc);
+    return vfs_rename(ksrc, kdst) ? 0 : path_change_errno(ksrc);
 }
 
 int sys_chmod_impl(const char* path, unsigned int mode) {
@@ -1596,7 +1611,7 @@ int sys_chmod_impl(const char* path, unsigned int mode) {
     perm_rc = check_path_permission(proc, kpath, 0, &info);
     if (perm_rc < 0) return perm_rc;
     if (!process_is_root(proc) && proc->euid != info.uid) return -EPERM;
-    return vfs_chmod(kpath, (u16)mode) ? 0 : path_lookup_errno(kpath);
+    return vfs_chmod(kpath, (u16)mode) ? 0 : path_change_errno(kpath);
 }
 
 int sys_chown_impl(const char* path, unsigned int uid, unsigned int gid) {
@@ -1615,7 +1630,7 @@ int sys_chown_impl(const char* path, unsigned int uid, unsigned int gid) {
     if (!process_is_root(proc)) return -EPERM;
     perm_rc = check_path_permission(proc, kpath, 0, 0);
     if (perm_rc < 0) return perm_rc;
-    return vfs_chown(kpath, (u16)uid, (u16)gid) ? 0 : path_lookup_errno(kpath);
+    return vfs_chown(kpath, (u16)uid, (u16)gid) ? 0 : path_change_errno(kpath);
 }
 
 int sys_utimens_impl(const char* path, const struct user_timespec* times) {
@@ -1662,9 +1677,9 @@ static int sys_utimens_kpath_impl(const char* kpath,
         mtime = atime;
     }
     if (nofollow) {
-        return vfs_lutimes(kpath, atime, mtime) ? 0 : path_lookup_errno(kpath);
+        return vfs_lutimes(kpath, atime, mtime) ? 0 : path_change_errno(kpath);
     }
-    return vfs_utimes(kpath, atime, mtime) ? 0 : path_lookup_errno(kpath);
+    return vfs_utimes(kpath, atime, mtime) ? 0 : path_change_errno(kpath);
 }
 
 int sys_utimensat_impl(int dirfd,
@@ -1700,7 +1715,7 @@ int sys_mknod_impl(const char* path, unsigned int mode, unsigned int dev) {
         return 0;
     }
     if (vfs_lstat_info(kpath, &info)) return -EEXIST;
-    return path_lookup_errno(kpath);
+    return path_change_errno(kpath);
 }
 
 int sys_ftruncate_impl(int fd, unsigned int size) {
@@ -1800,7 +1815,7 @@ static void statfs_fill_pseudo(const kernel_mount_t* mnt, sys_statfs_t* out) {
 static int statfs_fill_ext2(const kernel_mount_t* mnt, sys_statfs_t* out) {
     ext2_fsinfo_t info;
 
-    if (!ext2_fsinfo(&info)) return -EIO;
+    if (!vfs_fsinfo(&info)) return -EIO;
     k_memset(out, 0, sizeof(*out));
     out->f_type = mnt ? mnt->magic : SYS_STATFS_EXT2_MAGIC;
     out->f_bsize = info.cluster_bytes ? (long)info.cluster_bytes : 1024L;
@@ -2026,7 +2041,7 @@ int sys_fsinfo_impl(sys_fsinfo_t* out_info) {
     sys_fsinfo_t user_info;
 
     if (!out_info) return -EFAULT;
-    if (!ext2_fsinfo(&info)) return -EIO;
+    if (!vfs_fsinfo(&info)) return -EIO;
 
     user_info.total_bytes = info.total_bytes;
     user_info.used_bytes = info.used_bytes;
@@ -2052,7 +2067,7 @@ int sys_fsmap_impl(sys_fsmap_request_t* user_req) {
     }
     if (!req.states) return -EFAULT;
     if (!user_buf_ok((unsigned int)req.states, req.max_clusters)) return -EFAULT;
-    if (!ext2_fsmap(req.start_cluster, req.max_clusters, req.states, &out_clusters)) return -EIO;
+    if (!vfs_fsmap(req.start_cluster, req.max_clusters, req.states, &out_clusters)) return -EIO;
 
     req.out_clusters = out_clusters;
     if (copy_to_user(user_req, &req, sizeof(req)) < 0) return -EFAULT;
@@ -2062,15 +2077,15 @@ int sys_fsmap_impl(sys_fsmap_request_t* user_req) {
 
 int sys_block_read_sector_impl(unsigned int lba, void* user_buf) {
     block_device_t* dev = ext2_block_device();
+    unsigned int flags;
     int rc = 0;
 
     if (!user_buf) return -EFAULT;
     if (!user_buf_ok((unsigned int)user_buf, sizeof(s_sys_block_sector))) return -EFAULT;
     if (!dev || dev->sector_size != sizeof(s_sys_block_sector)) return -EIO;
 
-    while (!__sync_bool_compare_and_swap(&s_sys_block_sector_locked, 0, 1)) {
-        __asm__ __volatile__("" : : : "memory");
-    }
+    /* The volume lock also guards the shared sector buffer. */
+    flags = ext2_lock();
 
     if (!block_read(dev, lba, 1, s_sys_block_sector)) {
         rc = -EIO;
@@ -2082,7 +2097,7 @@ int sys_block_read_sector_impl(unsigned int lba, void* user_buf) {
     }
 
 out:
-    __sync_lock_release(&s_sys_block_sector_locked);
+    ext2_unlock(flags);
     return rc;
 }
 

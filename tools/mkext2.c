@@ -365,7 +365,10 @@ static void write_directory(node_t* dir) {
     write_dirent(buf, off, dir->ino, (u16)dir_entry_need("."), ".", EXT2_FT_DIR);
     off += dir_entry_need(".");
     u32 parent_ino = dir->parent ? dir->parent->ino : dir->ino;
-    write_dirent(buf, off, parent_ino, (u16)dir_entry_need(".."), "..", EXT2_FT_DIR);
+    /* The last entry always runs to the end of the block. */
+    write_dirent(buf, off, parent_ino,
+                 (u16)(dir->children ? dir_entry_need("..") : BLOCK_SIZE - off),
+                 "..", EXT2_FT_DIR);
     off += dir_entry_need("..");
 
     for (child_ref_t* ref = dir->children; ref; ref = ref->next) {
@@ -543,7 +546,15 @@ static void write_superblock(void) {
     put_u32(sb, 100, 0x2);
 }
 
-static void write_group_desc(void) {
+static u32 count_directories(node_t* node) {
+    u32 dirs = node->is_dir ? 1u : 0u;
+    for (child_ref_t* ref = node->children; ref; ref = ref->next) {
+        dirs += count_directories(ref->node);
+    }
+    return dirs;
+}
+
+static void write_group_desc(node_t* root) {
     u8* gd = block_ptr(GROUP_DESC_BLOCK);
     memset(gd, 0, BLOCK_SIZE);
     put_u32(gd, 0, BLOCK_BITMAP_BLOCK);
@@ -551,6 +562,7 @@ static void write_group_desc(void) {
     put_u32(gd, 8, INODE_TABLE_BLOCK);
     put_u16(gd, 12, (u16)count_free_blocks());
     put_u16(gd, 14, (u16)count_free_inodes());
+    put_u16(gd, 16, (u16)count_directories(root));
 }
 
 static void prepare_metadata(node_t* root) {
@@ -561,10 +573,17 @@ static void prepare_metadata(node_t* root) {
     }
     mark_node_blocks(root);
     mark_inode_bits();
+    /* Bits past the end of the volume count as used. */
+    for (u32 bit = TOTAL_BLOCKS; bit < BLOCK_SIZE * 8u; bit++) {
+        bit_set(block_bitmap, bit);
+    }
+    for (u32 bit = TOTAL_INODES; bit < BLOCK_SIZE * 8u; bit++) {
+        bit_set(block_ptr(INODE_BITMAP_BLOCK), bit);
+    }
     write_data(root);
     write_inodes(root);
     write_superblock();
-    write_group_desc();
+    write_group_desc(root);
 }
 
 static void verify_image(node_t* root) {

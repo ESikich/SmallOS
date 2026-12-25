@@ -7,6 +7,7 @@
 #include "terminal.h"
 #include "memory.h"
 #include "timer.h"
+#include "ext2.h"
 
 extern void sched_switch(unsigned int* save_esp,
                          unsigned int  next_esp,
@@ -244,6 +245,16 @@ void sched_yield_now(unsigned int esp) {
     sched_do_switch(esp);
 }
 
+/*
+ * Closing files may write to the volume. A Ctrl+C can get here from an
+ * interrupt, or from the USB keyboard service while it owns the bus the volume
+ * needs, and waiting would then never end. In that case leave the files to
+ * process_destroy(), which always runs from a task that can wait.
+ */
+static void sched_release_exit_resources(process_t* proc) {
+    if (!ext2_lock_busy()) process_release_exit_resources(proc);
+}
+
 void sched_exit_current(unsigned int esp) {
     if (s_current_idx < 0 || s_current_idx >= s_count) {
         terminal_puts("sched: no current task to exit\n");
@@ -261,7 +272,7 @@ void sched_exit_current(unsigned int esp) {
     }
 
     cur->sched_esp = esp;
-    process_release_exit_resources(cur);
+    sched_release_exit_resources(cur);
     cur->state = PROCESS_STATE_ZOMBIE;
     process_wake_parent_waiter(cur);
     sched_dequeue(cur);
@@ -307,7 +318,7 @@ void sched_kill(process_t* proc, unsigned int esp) {
         }
     }
 
-    process_release_exit_resources(proc);
+    sched_release_exit_resources(proc);
     proc->state = PROCESS_STATE_ZOMBIE;
     process_wake_parent_waiter(proc);
     sched_dequeue(proc);

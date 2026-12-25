@@ -285,9 +285,9 @@ static int vfs_file_load_cache(fd_entry_t* ent) {
     unsigned int flags;
     int ok;
 
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     ok = ext2_read_path_to_sink(obj->name, &sink, &loaded_size);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (!ok) {
         vfs_file_cache_free(ent);
         return 0;
@@ -336,9 +336,9 @@ static int vfs_file_read(fd_entry_t* ent, char* buf, unsigned int len) {
     }
 
     {
-        unsigned int flags = vfs_irq_save();
+        unsigned int flags = ext2_lock();
         int ok = ext2_read_at_path(obj->name, obj->offset, (u8*)buf, len, &read_len);
-        vfs_irq_restore(flags);
+        ext2_unlock(flags);
         if (!ok) {
             return -EIO;
         }
@@ -382,9 +382,9 @@ static int vfs_file_write(fd_entry_t* ent, const char* buf, unsigned int len) {
         return -EIO;
     }
     {
-        unsigned int flags = vfs_irq_save();
+        unsigned int flags = ext2_lock();
         int ok = ext2_write_at_path(obj->name, obj->offset, (const u8*)buf, len, &obj->size, 1);
-        vfs_irq_restore(flags);
+        ext2_unlock(flags);
         if (!ok) {
             return -EIO;
         }
@@ -461,9 +461,9 @@ static int vfs_file_flush(fd_entry_t* ent) {
     vfs_page_source_t page_source = { ent };
     ext2_data_source_t source = { &page_source, vfs_page_source_read };
 
-    unsigned int flags = vfs_irq_save();
-    int ok = ext2_write_path_from_source(obj->name, &source, obj->size);
-    vfs_irq_restore(flags);
+    unsigned int flags = ext2_lock();
+    int ok = ext2_write_path_from_source(obj->name, &source, obj->size) && ext2_sync();
+    ext2_unlock(flags);
     if (!ok) {
         return 0;
     }
@@ -488,6 +488,9 @@ static void vfs_file_close(fd_entry_t* ent) {
         }
         if (obj->writable && obj->dirty) {
             (void)vfs_file_flush(ent);
+        } else if (obj->writable && obj->size > VFS_FILE_CACHE_MAX_BYTES) {
+            /* Large files bypass the cache, so nothing has committed them. */
+            (void)vfs_sync();
         }
         vfs_file_cache_free(ent);
         pmm_free_frame(obj_frame);
@@ -597,9 +600,9 @@ int vfs_file_stat_info_fd(fd_entry_t* ent, sys_stat_info_t* out) {
     if (!ent || !ent->valid || ent->kind != PROCESS_HANDLE_KIND_FILE || !obj || !out) {
         return -EBADF;
     }
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     ok = ext2_stat_info(obj->name, &info);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) {
         vfs_copy_ext2_stat(out, &info);
         return 0;
@@ -625,9 +628,9 @@ int vfs_file_truncate_fd(fd_entry_t* ent, u32 size) {
     if (obj->is_dir) return -EISDIR;
     if (obj->dirty && !vfs_file_flush(ent)) return -EIO;
     {
-        unsigned int flags = vfs_irq_save();
+        unsigned int flags = ext2_lock();
         int ok = ext2_resize_path(obj->name, size);
-        vfs_irq_restore(flags);
+        ext2_unlock(flags);
         if (!ok) return -EIO;
     }
     vfs_ro_map_invalidate_path(obj->name);
@@ -739,9 +742,9 @@ int vfs_read_path_at(const char* path, u32 offset, u8* out, u32 len, u32* out_re
     if (!path || !out) return -EINVAL;
     if (len == 0u) return 0;
 
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     ok = ext2_read_at_path(path, offset, out, len, &read_len);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (!ok) return -EIO;
     if (out_read) *out_read = read_len;
     return 0;
@@ -858,20 +861,16 @@ void vfs_file_map_cache_stats(u32* out_pages, u32* out_mapped_refs) {
 
 const u8* vfs_load_file(const char* path, u32* out_size) {
     const u8* data;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     data = ext2_load(path, out_size);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return data;
 }
 
 static unsigned int vfs_irq_save(void) {
     unsigned int flags;
 
-    /*
-     * ext2 still keeps per-operation scratch state in driver globals. Keep
-     * individual ext2 calls non-preemptible until that state moves onto the
-     * stack or into an explicit filesystem lock.
-     */
+    /* Guards the VFS page cache only. Calls into ext2 use ext2_lock(). */
     __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags) :: "memory");
     return flags;
 }
@@ -898,16 +897,15 @@ u8* vfs_load_file_owned(const char* path,
         return 0;
     }
     /*
-     * The ext2 driver still owns shared scratch buffers internally. Keep the
-     * executable size lookup and read non-preemptible so another task cannot
-     * reuse those buffers halfway through loading an image.
+     * The ext2 driver owns shared scratch buffers, so the size lookup and the
+     * read each hold the volume lock.
      */
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     if (!ext2_stat(path, &size)) {
-        vfs_irq_restore(flags);
+        ext2_unlock(flags);
         return 0;
     }
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (size == 0 || size > EXT2_MAX_LOAD_FILE_BYTES) {
         return 0;
     }
@@ -920,13 +918,13 @@ u8* vfs_load_file_owned(const char* path,
     data = (u8*)paging_phys_to_kernel_virt(frame);
     k_memset(data, 0, frames * PAGE_SIZE);
 
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     if (!ext2_read_at_path(path, 0, data, size, &read) || read != size) {
-        vfs_irq_restore(flags);
+        ext2_unlock(flags);
         pmm_free_contiguous_frames(frame, frames);
         return 0;
     }
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
 
     *out_size = size;
     *out_frame = frame;
@@ -945,9 +943,9 @@ int vfs_stat(const char* path, u32* out_size, int* out_is_dir) {
     int is_dir;
     unsigned int flags;
 
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     if (ext2_stat(path, &size)) {
-        vfs_irq_restore(flags);
+        ext2_unlock(flags);
         if (out_size) {
             *out_size = size;
         }
@@ -958,7 +956,7 @@ int vfs_stat(const char* path, u32* out_size, int* out_is_dir) {
     }
 
     is_dir = ext2_is_dir(path);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (!is_dir) {
         return 0;
     }
@@ -978,9 +976,9 @@ int vfs_stat_info(const char* path, sys_stat_info_t* out) {
     unsigned int flags;
 
     if (!out) return 0;
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     ok = ext2_stat_info(path, &info);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (!ok) return 0;
     vfs_copy_ext2_stat(out, &info);
     return 1;
@@ -992,9 +990,9 @@ int vfs_lstat_info(const char* path, sys_stat_info_t* out) {
     unsigned int flags;
 
     if (!out) return 0;
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     ok = ext2_lstat_info(path, &info);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (!ok) return 0;
     vfs_copy_ext2_stat(out, &info);
     return 1;
@@ -1002,9 +1000,9 @@ int vfs_lstat_info(const char* path, sys_stat_info_t* out) {
 
 int vfs_is_dir(const char* path) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_is_dir(path);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return ok;
 }
 
@@ -1013,35 +1011,36 @@ int vfs_write_root(const char* name, const u8* data, u32 size) {
     unsigned int flags;
 
     vfs_ro_map_invalidate_path(name);
-    flags = vfs_irq_save();
+    flags = ext2_lock();
     ok = ext2_write(name, data, size);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return ok;
 }
 
 int vfs_write_path(const char* path, const u8* data, u32 size) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_write_path(path, data, size);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_unlink(const char* path) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_rm(path);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_rename(const char* src, const char* dst) {
     int ok;
-    unsigned int flags = vfs_irq_save();
-    ok = ext2_move(src, dst);
-    vfs_irq_restore(flags);
+    unsigned int flags = ext2_lock();
+    /* Callers rename to commit a finished file, so make it stick. */
+    ok = ext2_move(src, dst) && ext2_sync();
+    ext2_unlock(flags);
     if (ok) {
         vfs_ro_map_invalidate_path(src);
         vfs_ro_map_invalidate_path(dst);
@@ -1049,11 +1048,19 @@ int vfs_rename(const char* src, const char* dst) {
     return ok;
 }
 
+int vfs_sync(void) {
+    int ok;
+    unsigned int flags = ext2_lock();
+    ok = ext2_sync();
+    ext2_unlock(flags);
+    return ok;
+}
+
 int vfs_link(const char* oldpath, const char* newpath) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_link(oldpath, newpath);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) {
         vfs_ro_map_invalidate_path(oldpath);
         vfs_ro_map_invalidate_path(newpath);
@@ -1063,88 +1070,88 @@ int vfs_link(const char* oldpath, const char* newpath) {
 
 int vfs_symlink(const char* target, const char* linkpath) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_symlink(target, linkpath);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(linkpath);
     return ok;
 }
 
 int vfs_readlink(const char* path, char* out, u32 out_size, u32* out_len) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_readlink(path, out, out_size, out_len);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return ok;
 }
 
 int vfs_chmod(const char* path, u16 mode) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_chmod(path, mode);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_chown(const char* path, u16 uid, u16 gid) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_chown(path, uid, gid);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_utimes(const char* path, u32 atime, u32 mtime) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_utimes(path, atime, mtime);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_lutimes(const char* path, u32 atime, u32 mtime) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_lutimes(path, atime, mtime);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_mknod(const char* path, u16 mode, u32 rdev) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_mknod(path, mode, rdev);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_resize(const char* path, u32 size) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_resize_path(path, size);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     if (ok) vfs_ro_map_invalidate_path(path);
     return ok;
 }
 
 int vfs_mkdir(const char* path) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_mkdir(path);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return ok;
 }
 
 int vfs_rmdir(const char* path) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_rmdir(path);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return ok;
 }
 
@@ -1155,10 +1162,10 @@ int vfs_dirent_at(const char* path,
                   u32* out_size,
                   int* out_is_dir) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_dirent_at(path, index, out_name, out_name_size,
                         out_size, out_is_dir);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
     return ok;
 }
 
@@ -1168,8 +1175,22 @@ int vfs_dirents_read(const char* path,
                      u32 max_entries,
                      u32* out_count) {
     int ok;
-    unsigned int flags = vfs_irq_save();
+    unsigned int flags = ext2_lock();
     ok = ext2_dirents_read(path, start_index, out, max_entries, out_count);
-    vfs_irq_restore(flags);
+    ext2_unlock(flags);
+    return ok;
+}
+
+int vfs_fsinfo(ext2_fsinfo_t* out) {
+    unsigned int flags = ext2_lock();
+    int ok = ext2_fsinfo(out);
+    ext2_unlock(flags);
+    return ok;
+}
+
+int vfs_fsmap(u32 start_cluster, u32 max_clusters, u8* states, u32* out_clusters) {
+    unsigned int flags = ext2_lock();
+    int ok = ext2_fsmap(start_cluster, max_clusters, states, out_clusters);
+    ext2_unlock(flags);
     return ok;
 }

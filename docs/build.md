@@ -539,6 +539,10 @@ interactive default-shell session remains open before accepting input. The
 smoke harness writes the host SSH transcript to `/tmp/smallos-tinyssh.log` by
 default; set `TINYSSH_SMOKE_LOG` to override it.
 
+`make usb-storage-write-smoke` boots copies of that image over the same path,
+changes files, reboots, and checks the result with `e2fsck` and `debugfs`. It
+also covers a write-protected stick and one whose writes fail.
+
 `make usb-storage-smoke` boots the canonical raw image through QEMU OHCI USB
 mass storage (`-device pci-ohci` plus `-device usb-storage`) with the loader2
 RAM fallback disabled. It verifies that ATA mount failure is tolerated, `usbms`
@@ -564,6 +568,7 @@ make dynlink-negative-smoke SERIAL_CONSOLE=1
 make dyn-size-report SERIAL_CONSOLE=1
 make test SERIAL_CONSOLE=1 QEMU_SELFTEST_FLAGS=--summary
 make usb-storage-smoke SERIAL_CONSOLE=1
+make usb-storage-write-smoke
 make usb-ramdisk-fallback-smoke SERIAL_CONSOLE=1
 make verify-network SERIAL_CONSOLE=1
 make verify-display SERIAL_CONSOLE=1

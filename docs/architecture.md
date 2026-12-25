@@ -128,7 +128,7 @@ Inside `kernel_main()`:
 13. `tcp_init()` — create and enqueue the TCP/network service kernel task
 14. `process_create_kernel_task("bootnet", ...)` — if a NIC is present, request DHCP IPv4 configuration from the attached network and then run best-effort NTP through the DHCP gateway. The runtime network config is shared by ARP, TCP, NTP, `netinfo`, and the `/bin/ip` and `/bin/ipconfig` configuration tools. Static IPv4 settings use the same `SYS_NET_OP` path and remain runtime-only.
 15. `process_create_kernel_task("bootsvc", ...)` — wait until ext2 is mounted and the splash has been presented, then queue the default FTP, cserve, and TinySSH user services. Service status is appended to `/var/log/boot.txt` without drawing over the splash.
-16. `process_create_kernel_task("bootseq", ...)` - create the post-diagnostics boot sequence task. `bootseq` mounts writable ATA, read-only USB mass storage, or loader2 RAM fallback, saves the accumulated boot log to `/var/log/boot.txt` when the filesystem is writable, loads `/bin/login` suspended, and runs `/bin/bootsplash boot/splash.bmp`. While that splash remains visible, `bootseq` probes OHCI boot keyboard/mouse HID, starts the retrying USB HID service, captures input diagnostics, and refreshes the boot log. It then clears the splash, prints the welcome/time/network/memory summary plus `SmallOS ready`, and releases login. The native login prompt uses `/etc/passwd` and `/etc/shadow`, starts `/bin/shell` for the sample empty-shadow `root` account, and is relaunched after logout; if login cannot load, `bootseq` falls back to `/bin/shell` when available.
+16. `process_create_kernel_task("bootseq", ...)` - create the post-diagnostics boot sequence task. `bootseq` mounts writable ATA, USB mass storage, or loader2 RAM fallback, saves the accumulated boot log to `/var/log/boot.txt` when the filesystem is writable, loads `/bin/login` suspended, and runs `/bin/bootsplash boot/splash.bmp`. While that splash remains visible, `bootseq` probes OHCI boot keyboard/mouse HID, starts the retrying USB HID service, captures input diagnostics, and refreshes the boot log. It then clears the splash, prints the welcome/time/network/memory summary plus `SmallOS ready`, and releases login. The native login prompt uses `/etc/passwd` and `/etc/shadow`, starts `/bin/shell` for the sample empty-shadow `root` account, and is relaunched after logout; if login cannot load, `bootseq` falls back to `/bin/shell` when available.
 17. `sched_enqueue(boot_proc)` — make the boot sequence task runnable
 18. `process_start_reaper()` — create and enqueue the zombie reaper kernel task
 19. `sched_start(boot_proc)` - switch from the boot stack into the boot sequence task with interrupts still masked
@@ -824,7 +824,7 @@ blocks 4-35         inode table
 block 36+           file and directory data blocks
 ```
 
-The ext2 start LBA is computed during final image assembly by `mkimage` as `kernel_lba + kernel_sectors` and written into partition entry 1 of the MBR partition table. `loader2.asm` reads partition entry 0 to load the kernel. With the default `BOOT_RAMDISK_FALLBACK=never` policy, normal VM/IDE boots skip the fallback preload. `BOOT_RAMDISK_FALLBACK=auto` preloads the used portion of partition entry 1 only when EDD does not identify the boot drive as USB or ATA. USB image and explicit fallback targets force `BOOT_RAMDISK_FALLBACK=always` so hardware-oriented builds retain a BIOS preload path, while direct QEMU USB storage runs keep it disabled to test `usb0` directly. At runtime, the storage policy selects a block backend, reads sector 0 through that backend, extracts the ext2 partition metadata, and uses it to locate the live volume. It tries writable ATA first, then USB mass storage (`usb0`, read-only), then the preloaded RAM fallback when one exists.
+The ext2 start LBA is computed during final image assembly by `mkimage` as `kernel_lba + kernel_sectors` and written into partition entry 1 of the MBR partition table. `loader2.asm` reads partition entry 0 to load the kernel. With the default `BOOT_RAMDISK_FALLBACK=never` policy, normal VM/IDE boots skip the fallback preload. `BOOT_RAMDISK_FALLBACK=auto` preloads the used portion of partition entry 1 only when EDD does not identify the boot drive as USB or ATA. USB image and explicit fallback targets force `BOOT_RAMDISK_FALLBACK=always` so hardware-oriented builds retain a BIOS preload path, while direct QEMU USB storage runs keep it disabled to test `usb0` directly. At runtime, the storage policy selects a block backend, reads sector 0 through that backend, extracts the ext2 partition metadata, and uses it to locate the live volume. It tries writable ATA first, then USB mass storage (`usb0`), then the preloaded RAM fallback when one exists.
 
 Verified by `make image-layout-check`: partition entry 1 has type `0x83` and
 points at the appended ext2 image; the runtime then validates magic `0xEF53` in
@@ -843,10 +843,17 @@ is unavailable or fails. QEMU emulates the primary channel at `0x1F0`.
 
 `src/drivers/usb_storage.c` exposes the first supported OHCI USB mass-storage
 device as `usb0` through the same `block_device_t` interface used by ATA. It
-implements USB Bulk-Only Transport with enough SCSI for boot-time reads:
-INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10), and READ(10). The
-device is mounted read-only today, so `/var/log/boot.txt` and guest file writes
-are not persisted when ext2 is mounted from USB storage.
+implements USB Bulk-Only Transport with INQUIRY, TEST UNIT READY, REQUEST SENSE,
+MODE SENSE(6) for write protection, READ CAPACITY(10), READ(10), WRITE(10), and
+SYNCHRONIZE CACHE(10). Each command moves at most 4 KiB. Write data passes
+through one kernel page because callers may hand over user memory the controller
+cannot address. Stalls and transport errors go through BOT reset recovery and up
+to three attempts. A device without SYNCHRONIZE CACHE counts as having no cache.
+
+A filesystem call claims the USB bus with `usb_bus_op_begin()` before it starts.
+A process killed while the bus is busy, for example by Ctrl+C on a USB keyboard,
+leaves its open files to `process_destroy()`, since the kill may be running
+inside the task that owns the bus.
 
 `src/drivers/usb.c` also owns OHCI boot HID enumeration. Keyboard and mouse
 discovery remain retryable after the first failed pass; failed attempts restore
@@ -1039,7 +1046,7 @@ TCP service task — drains NIC RX, dispatches ARP/IPv4/TCP frames, advertises r
 page-aware copy-from-user validation — syscall pointer arguments are checked against user address space [USER_CODE_BASE, USER_STACK_TOP), mapped user pages, page-crossing buffers/structs, and wrapped variable-length byte counts before dereference
 preemptive round-robin scheduler — timer IRQ context switch, `SCHED_QUANTUM_MS` quantum
 ATA disk driver — 28-bit LBA reads/writes from primary IDE channel (0x1F0), with bus-master DMA and PIO fallback
-USB storage/HID driver — OHCI Bulk-Only Transport/SCSI read-only block device used as `usb0`, plus retrying boot keyboard/mouse polling
+USB storage/HID driver — OHCI Bulk-Only Transport/SCSI block device used as `usb0`, plus retrying boot keyboard/mouse polling
 ext2 filesystem — user programs loaded from ATA, USB storage, or the boot RAM fallback
 run/runimg infrastructure removed — direct shell execution is the primary external program path, and `SYS_EXEC` reuses that same foreground ELF execution machinery
 interactive shell with builtin job control plus `/bin` command binaries such as meminfo / memmap / cpuz / top / ataread / ls / tree / fsread / mkdir / rmdir

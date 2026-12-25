@@ -44,6 +44,7 @@ extern void wyse_pad_packet(const unsigned char *,unsigned);
 #define OHCI_HC_BULK_CUR      0x2Cu
 #define OHCI_HC_DONE_HEAD     0x30u
 #define OHCI_HC_FM_INTERVAL   0x34u
+#define OHCI_HC_FM_NUMBER     0x3Cu
 #define OHCI_HC_PERIOD_START  0x40u
 #define OHCI_HC_LS_THRESHOLD  0x44u
 #define OHCI_HC_RH_DESC_A     0x48u
@@ -61,6 +62,7 @@ extern void wyse_pad_packet(const unsigned char *,unsigned);
 #define OHCI_RHDA_NPS         0x00000200u
 #define OHCI_RHDA_PSM         0x00000100u
 #define OHCI_RHS_LPSC         0x00010000u
+#define USB_STORAGE_SCANS     5u
 #define OHCI_PORT_CCS         0x00000001u
 #define OHCI_PORT_PES         0x00000002u
 #define OHCI_PORT_PSS         0x00000004u
@@ -79,6 +81,7 @@ extern void wyse_pad_packet(const unsigned char *,unsigned);
 #define OHCI_ED_HEAD_TOGGLE    0x00000002u
 
 #define OHCI_TD_CC_SHIFT       28u
+#define OHCI_TD_CC_STALL       0x4u
 #define OHCI_TD_CC_NOT_ACCESSED 0xFu
 #define OHCI_TD_DP_SETUP       0x00000000u
 #define OHCI_TD_DP_OUT         0x00080000u
@@ -92,6 +95,8 @@ extern void wyse_pad_packet(const unsigned char *,unsigned);
 #define USB_REQ_GET_DESCRIPTOR 0x06u
 #define USB_REQ_SET_ADDRESS    0x05u
 #define USB_REQ_SET_CONFIGURATION 0x09u
+#define USB_REQ_CLEAR_FEATURE 0x01u
+#define USB_REQ_BULK_ONLY_RESET 0xFFu
 #define USB_REQ_SET_IDLE       0x0Au
 #define USB_REQ_SET_PROTOCOL   0x0Bu
 
@@ -229,6 +234,8 @@ static int s_usb_storage_active = 0;
 static unsigned int s_usb_storage_controller_index = 0;
 static unsigned int s_usb_storage_port_index = 0;
 static volatile int s_usb_bus_locked = 0;
+static unsigned int s_usb_bus_op_flags = 0;
+static unsigned int s_usb_bus_op_depth = 0;
 static unsigned int s_usb_locked_keyboard_was_skipped = 0;
 static unsigned int s_usb_locked_mouse_was_skipped = 0;
 
@@ -1014,8 +1021,40 @@ void usb_bus_unlock(void) {
     __sync_lock_release(&s_usb_bus_locked);
 }
 
+int usb_bus_busy(void) {
+    return s_usb_bus_locked;
+}
+
+/*
+ * Own the bus across a whole filesystem operation. Any wait for the HID
+ * service happens here, before the caller has touched shared state. After
+ * that, interrupts stay off until the matching end, so nothing else can run
+ * and the transfers inside need no further locking. Never sleep in between.
+ */
+void usb_bus_op_begin(void) {
+    unsigned int flags;
+
+    __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags) :: "memory");
+    if (s_usb_bus_op_depth == 0u) {
+        while (!usb_bus_try_lock()) {
+            __asm__ __volatile__("sti; hlt; cli" ::: "memory");
+        }
+        s_usb_bus_op_flags = flags;
+    }
+    s_usb_bus_op_depth++;
+}
+
+void usb_bus_op_end(void) {
+    unsigned int flags;
+
+    if (s_usb_bus_op_depth == 0u || --s_usb_bus_op_depth != 0u) return;
+    flags = s_usb_bus_op_flags;
+    usb_bus_unlock();
+    __asm__ __volatile__("push %0; popf" :: "r"(flags) : "memory", "cc");
+}
+
 void usb_bus_lock_hid_suspended(void) {
-    usb_bus_lock();
+    if (s_usb_bus_op_depth == 0u) usb_bus_lock();
 
     s_usb_locked_keyboard_was_skipped = 0;
     s_usb_locked_mouse_was_skipped = 0;
@@ -1042,7 +1081,7 @@ void usb_bus_unlock_hid_suspended(void) {
 
     s_usb_locked_keyboard_was_skipped = 0;
     s_usb_locked_mouse_was_skipped = 0;
-    usb_bus_unlock();
+    if (s_usb_bus_op_depth == 0u) usb_bus_unlock();
 }
 
 static void ohci_wait_frame(void) {
@@ -1054,15 +1093,59 @@ static void ohci_wait_frame(void) {
     }
 }
 
-static int ohci_wait_td(const ohci_td_t* td, unsigned int timeout_ms) {
-    unsigned int deadline = timer_get_ticks() + timer_ms_to_ticks_round_up(timeout_ms);
-    unsigned int spins = 0;
+/*
+ * Time transfers by the controller's own 1 ms frame counter. Filesystem calls
+ * run with interrupts off, so timer ticks stand still while they wait here.
+ */
+#define OHCI_FRAME_STUCK_READS 1000000u
 
-    while ((int)(timer_get_ticks() - deadline) < 0 && spins++ < 100000000u) {
-        if (ohci_td_done(td)) {
-            return ohci_td_ok(td);
+static unsigned int ohci_frame_number(volatile u32* regs) {
+    return regs[OHCI_HC_FM_NUMBER / 4u] & 0xFFFFu;
+}
+
+/* Returns 0 once the time is up, or if the frame counter has stopped. */
+static int ohci_frames_remain(volatile u32* regs,
+                              unsigned int* last,
+                              unsigned int* stuck,
+                              unsigned int* frames) {
+    unsigned int now = ohci_frame_number(regs);
+    unsigned int passed = (now - *last) & 0xFFFFu;
+
+    if (passed == 0u) return ++*stuck < OHCI_FRAME_STUCK_READS;
+    *last = now;
+    *stuck = 0;
+    if (passed >= *frames) return 0;
+    *frames -= passed;
+    return 1;
+}
+
+static void ohci_wait_frames(volatile u32* regs, unsigned int frames) {
+    unsigned int last = ohci_frame_number(regs);
+    unsigned int stuck = 0;
+
+    while (ohci_frames_remain(regs, &last, &stuck, &frames)) { }
+}
+
+/*
+ * The controller may write a TD back after each packet with no error set, so
+ * its condition code cannot say that it is finished. The endpoint moving past
+ * it can. An endpoint halted by an error has moved past the failed TD too.
+ */
+static int ohci_wait_td(volatile u32* regs,
+                        const ohci_ed_t* ed,
+                        const ohci_td_t* td,
+                        unsigned int timeout_ms) {
+    unsigned int last = ohci_frame_number(regs);
+    unsigned int stuck = 0;
+    unsigned int frames = timeout_ms + 1u;
+
+    do {
+        for (unsigned int i = 0; i < 64u; i++) {
+            u32 head = ed->head_td;
+            if ((head & OHCI_ED_HEAD_HALTED) != 0u) return 0;
+            if (((head ^ ed->tail_td) & ~0xFu) == 0u) return ohci_td_ok(td);
         }
-    }
+    } while (ohci_frames_remain(regs, &last, &stuck, &frames));
     return 0;
 }
 
@@ -1189,7 +1272,7 @@ static int ohci_control_transfer(volatile u32* regs,
         terminal_puts("usbmouse: kicked\n");
         ohci_print_state(regs, "postkick");
     }
-    if (!ohci_wait_td(tail, b_request == USB_REQ_SET_ADDRESS ? 100u : 1000u)) {
+    if (!ohci_wait_td(regs, &s_control_ed, tail, b_request == USB_REQ_SET_ADDRESS ? 100u : 1000u)) {
         if (s_usb_mouse_log) {
             terminal_puts("usbmouse: control fail req=");
             terminal_put_hex(b_request);
@@ -1420,7 +1503,8 @@ static int ohci_bulk_transfer(usb_mass_device_t* dev,
         regs[OHCI_HC_CONTROL / 4u] | OHCI_CONTROL_BLE | OHCI_CONTROL_USB_OPERATIONAL;
     regs[OHCI_HC_COMMAND_STATUS / 4u] = OHCI_CMD_BLF;
 
-    if (!ohci_wait_td(td, 2000u)) {
+    if (!ohci_wait_td(regs, &s_bulk_ed, td, dev->timeout_ms ? dev->timeout_ms : 2000u)) {
+        dev->bulk_last_cc = (td->control >> OHCI_TD_CC_SHIFT) & 0xFu;
         terminal_puts("usbbulk: fail ep=");
         terminal_put_uint(endpoint);
         terminal_puts(in ? " in" : " out");
@@ -1437,8 +1521,11 @@ static int ohci_bulk_transfer(usb_mass_device_t* dev,
         regs[OHCI_HC_CONTROL / 4u] = regs[OHCI_HC_CONTROL / 4u] & ~OHCI_CONTROL_BLE;
         regs[OHCI_HC_BULK_HEAD / 4u] = 0;
         regs[OHCI_HC_BULK_CUR / 4u] = 0;
+        /* The controller may finish the current frame with the old TD. */
+        ohci_wait_frames(regs, 2u);
         return 0;
     }
+    dev->bulk_last_cc = 0;
 
     if (td->cbp != 0u && td->cbp <= td->be) {
         unsigned int remain = td->be - td->cbp + 1u;
@@ -1468,13 +1555,67 @@ int usb_bulk_in(usb_mass_device_t* dev, void* data, unsigned int len, unsigned i
     return ohci_bulk_transfer(dev, 1u, data, len, out_len);
 }
 
+/*
+ * Queue at most 32 packets at a time. A real bus moves 19 per frame, so this
+ * costs little, but QEMU moves everything queued in one frame and since 10.0.13
+ * stops the controller past 33 packets.
+ */
+#define USB_BULK_OUT_PACKETS 32u
+
 int usb_bulk_out(usb_mass_device_t* dev, const void* data, unsigned int len) {
-    unsigned int actual = 0;
-    if (!ohci_bulk_transfer(dev, 0u, (void*)data, len, &actual)) {
+    const u8* next = (const u8*)data;
+    unsigned int limit;
+
+    if (!dev || !data || len == 0u) return 0;
+    limit = dev->bulk_out_packet_size * USB_BULK_OUT_PACKETS;
+    if (limit == 0u) return 0;
+    while (len != 0u) {
+        unsigned int chunk = len > limit ? limit : len;
+        unsigned int actual = 0;
+        if (!ohci_bulk_transfer(dev, 0u, (void*)next, chunk, &actual) || actual != chunk) {
+            return 0;
+        }
+        next += chunk;
+        len -= chunk;
+    }
+    return 1;
+}
+
+int usb_bulk_stalled(const usb_mass_device_t* dev) {
+    return dev && dev->bulk_last_cc == OHCI_TD_CC_STALL;
+}
+
+int usb_bulk_clear_halt(usb_mass_device_t* dev, unsigned int in) {
+    unsigned int endpoint;
+
+    if (!dev || !dev->regs) return 0;
+    endpoint = in ? (dev->bulk_in_endpoint | 0x80u) : dev->bulk_out_endpoint;
+    if (!ohci_control_transfer(dev->regs, dev->address, dev->low_speed,
+                               dev->control_packet_size,
+                               0x02u, USB_REQ_CLEAR_FEATURE,
+                               0, (unsigned short)endpoint, 0, 0, 0)) {
         return 0;
     }
-    (void)actual;
+    if (in) {
+        dev->bulk_in_toggle = 0;
+    } else {
+        dev->bulk_out_toggle = 0;
+    }
     return 1;
+}
+
+/* Bulk-Only Transport reset recovery: class reset, then clear both halts. */
+int usb_bulk_reset_recovery(usb_mass_device_t* dev) {
+    int ok;
+
+    if (!dev || !dev->regs) return 0;
+    ok = ohci_control_transfer(dev->regs, dev->address, dev->low_speed,
+                               dev->control_packet_size,
+                               0x21u, USB_REQ_BULK_ONLY_RESET,
+                               0, (unsigned short)dev->interface_number, 0, 0, 0);
+    ok &= usb_bulk_clear_halt(dev, 1u);
+    ok &= usb_bulk_clear_halt(dev, 0u);
+    return ok;
 }
 
 static int ohci_reset_port(volatile u32* regs, unsigned int port, unsigned int* low_speed) {
@@ -1738,6 +1879,8 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     if (low_speed) {
         return 0;
     }
+    /* USB gives a device 10 ms to recover from a reset. */
+    ohci_wait_frames(regs, 10u);
 
     k_memset(s_usb_buf, 0, sizeof(s_usb_buf));
     len = 8u;
@@ -1797,6 +1940,7 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     out->low_speed = low_speed;
     out->controller_index = ctrl_index;
     out->port_index = port;
+    out->control_packet_size = mps;
     if (!usb_parse_mass_storage_config(s_usb_buf, len, out)) {
         return 0;
     }
@@ -1824,8 +1968,7 @@ static int usb_try_mass_on_port(usb_controller_t* ctrl,
     return 1;
 }
 
-#ifdef WYSE_NES_PAD
-/* The BIOS can leave a high-speed boot disk on the Geode's EHCI sibling.
+/* The BIOS can leave a high-speed boot disk on the OHCI's EHCI sibling.
  * SmallOS drives bulk storage through OHCI after BIOS disk I/O ends. */
 static void usb_route_companion_ports(const pci_device_t* ohci) {
     for (unsigned int i = 0; i < s_usb_controller_count; i++) {
@@ -1877,7 +2020,6 @@ static int ohci_start_boot_storage(usb_controller_t* ctrl) {
     pci_write_config_word(dev->bus, dev->slot, dev->func, 4, cmd | PCI_COMMAND_BUS_MASTER);
     return 1;
 }
-#endif
 
 int usb_find_mass_storage(usb_mass_device_t* out) {
     int old_log = s_usb_mouse_log;
@@ -1896,9 +2038,7 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             continue;
         }
 
-#ifdef WYSE_NES_PAD
         if (!ohci_start_boot_storage(ctrl)) continue;
-#endif
         regs = ctrl->regs;
         ohci_quiet_interrupts(regs);
         regs[OHCI_HC_CONTROL / 4u] =
@@ -1906,9 +2046,7 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             OHCI_CONTROL_CLE | OHCI_CONTROL_BLE | OHCI_CONTROL_USB_OPERATIONAL;
         ohci_bind_hcca(regs);
         ohci_power_root_hub_quiet(regs);
-#ifdef WYSE_NES_PAD
         ohci_boot_delay(100 + 2 * (regs[OHCI_HC_RH_DESC_A / 4] >> 24));
-#endif
 
         ports = ctrl->ports;
         if (ports == 0u) {
@@ -1916,9 +2054,15 @@ int usb_find_mass_storage(usb_mass_device_t* out) {
             if (ports > 15u) ports = 15u;
         }
 
-        for (u32 port = 0; port < ports; port++) {
+        /* A stick can need more time or a second reset after the BIOS used it. */
+        for (u32 scan = 0; scan < ports * USB_STORAGE_SCANS; scan++) {
+            u32 port = scan % ports;
             u32 st = regs[(OHCI_HC_RH_PORT_BASE + port * 4u) / 4u];
             unsigned int address;
+            if (scan != 0u && port == 0u) {
+                ohci_boot_delay(100);
+                st = regs[(OHCI_HC_RH_PORT_BASE + port * 4u) / 4u];
+            }
             if (!(st & OHCI_PORT_CCS)) {
                 continue;
             }

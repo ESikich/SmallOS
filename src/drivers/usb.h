@@ -53,6 +53,9 @@ typedef struct {
     unsigned int bulk_out_packet_size;
     unsigned int bulk_in_toggle;
     unsigned int bulk_out_toggle;
+    unsigned int bulk_last_cc;
+    unsigned int control_packet_size;
+    unsigned int timeout_ms;
     unsigned int controller_index;
     unsigned int port_index;
 } usb_mass_device_t;
@@ -75,10 +78,16 @@ void usb_debug_snapshot(usb_debug_state_t* out);
 int usb_find_mass_storage(usb_mass_device_t* out);
 int usb_bulk_in(usb_mass_device_t* dev, void* data, unsigned int len, unsigned int* out_len);
 int usb_bulk_out(usb_mass_device_t* dev, const void* data, unsigned int len);
+int usb_bulk_stalled(const usb_mass_device_t* dev);
+int usb_bulk_clear_halt(usb_mass_device_t* dev, unsigned int in);
+int usb_bulk_reset_recovery(usb_mass_device_t* dev);
 int usb_bus_try_lock(void);
 void usb_bus_lock(void);
 void usb_bus_unlock(void);
 void usb_bus_lock_hid_suspended(void);
 void usb_bus_unlock_hid_suspended(void);
+void usb_bus_op_begin(void);
+void usb_bus_op_end(void);
+int usb_bus_busy(void);
 
 #endif /* USB_H */

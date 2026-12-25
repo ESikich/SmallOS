@@ -124,6 +124,9 @@ static int s_bitmaps_loaded = 0;
 static unsigned int s_bitmap_write_defer_depth = 0;
 static int s_block_bitmap_dirty = 0;
 static int s_inode_bitmap_dirty = 0;
+/* Superblock and group totals trail the bitmaps until the next ext2_sync(). */
+static int s_totals_dirty = 0;
+static int s_used_dirs_delta = 0;
 static u32 s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
 static u32 s_ext2_lba = 0;
 static u32 s_ext2_sectors = 0;
@@ -132,8 +135,9 @@ static u32 s_ramdisk_size = 0;
 static int s_use_boot_ramdisk = 0;
 static block_device_t* s_block_dev = 0;
 #ifdef WYSE_USB_SESSION
-/* This filesystem has fixed 4 KiB blocks. Keep the boot stick immutable
- * and give the guest the same writable session it had with a boot ramdisk. */
+/* This filesystem has fixed 4 KiB blocks. Keep the boot stick immutable,
+ * even though it could be written, and give the guest the same writable session
+ * it had with a boot ramdisk. WYSE_USB_PERSIST builds write to the stick. */
 static u8* s_session_pages[EXT2_TOTAL_BLOCKS];
 static int s_usb_session;
 static const u32* s_recovery_offsets;
@@ -447,6 +451,7 @@ static int read_bitmaps(void) {
 }
 
 static int write_block_bitmap(void) {
+    s_totals_dirty = 1;
     if (s_bitmap_write_defer_depth != 0u) {
         s_block_bitmap_dirty = 1;
         return 1;
@@ -457,6 +462,7 @@ static int write_block_bitmap(void) {
 }
 
 static int write_inode_bitmap(void) {
+    s_totals_dirty = 1;
     if (s_bitmap_write_defer_depth != 0u) {
         s_inode_bitmap_dirty = 1;
         return 1;
@@ -684,6 +690,20 @@ static int alloc_block_run(u32 count, u32* out_first) {
     return 0;
 }
 
+/* Take the longest run up to *count, so fragmented free space stays usable. */
+static int alloc_block_run_up_to(u32* count, u32* out_first) {
+    u32 want = *count;
+
+    while (want != 0u) {
+        if (alloc_block_run(want, out_first)) {
+            *count = want;
+            return 1;
+        }
+        want /= 2u;
+    }
+    return 0;
+}
+
 static u32 ptr_block_entry(u32 block, u32 index) {
     if (!block || index >= EXT2_PTRS_PER_BLOCK) return 0;
     if (!read_block(block, s_block2)) return 0;
@@ -810,7 +830,7 @@ static int inode_prepare_fresh_blocks(ext2_inode_t* inode,
         for (u32 i = 0; i < blocks; i++) {
             if (inode->block[logical + i] != 0u) return 0;
         }
-        if (!alloc_block_run(blocks, &first)) return -1;
+        if (!alloc_block_run_up_to(&blocks, &first)) return -1;
         for (u32 i = 0; i < blocks; i++) {
             inode->block[logical + i] = first + i;
         }
@@ -836,7 +856,11 @@ static int inode_prepare_fresh_blocks(ext2_inode_t* inode,
         for (u32 i = 0; i < blocks; i++) {
             if (read_u32_le(s_block2, (logical + i) * 4u) != 0u) return 0;
         }
-        if (!alloc_block_run(blocks, &first)) return -1;
+        if (!alloc_block_run_up_to(&blocks, &first)) {
+            /* A pointer block allocated above still holds stale data. */
+            (void)write_block(inode->block[12], s_block2);
+            return -1;
+        }
         for (u32 i = 0; i < blocks; i++) {
             write_u32_le(s_block2, (logical + i) * 4u, first + i);
         }
@@ -865,7 +889,10 @@ static int inode_prepare_fresh_blocks(ext2_inode_t* inode,
 
     u32 indirect = read_u32_le(s_block, outer * 4u);
     if (indirect == 0u) {
-        if (!alloc_block_uninit(&indirect)) return -1;
+        if (!alloc_block_uninit(&indirect)) {
+            (void)write_block(inode->block[13], s_block);
+            return -1;
+        }
         inode->blocks_512 += EXT2_SECTORS_PER_BLOCK;
         write_u32_le(s_block, outer * 4u, indirect);
         if (!write_block(inode->block[13], s_block)) return -1;
@@ -877,7 +904,10 @@ static int inode_prepare_fresh_blocks(ext2_inode_t* inode,
     for (u32 i = 0; i < blocks; i++) {
         if (read_u32_le(s_block2, (inner + i) * 4u) != 0u) return 0;
     }
-    if (!alloc_block_run(blocks, &first)) return -1;
+    if (!alloc_block_run_up_to(&blocks, &first)) {
+        (void)write_block(indirect, s_block2);
+        return -1;
+    }
     for (u32 i = 0; i < blocks; i++) {
         write_u32_le(s_block2, (inner + i) * 4u, first + i);
     }
@@ -1395,6 +1425,19 @@ static int file_read_to_sink(u32 ino,
     return 1;
 }
 
+static int free_logical_block(ext2_inode_t* inode, u32 logical);
+static int free_empty_indirect_blocks(ext2_inode_t* inode);
+
+/* Drop the blocks a failed write allocated past the end of the file. */
+static void trim_failed_write(ext2_inode_t* inode, u32 end) {
+    u32 last = (end + EXT2_BLOCK_SIZE - 1u) / EXT2_BLOCK_SIZE;
+
+    for (u32 logical = inode_block_count(inode); logical < last; logical++) {
+        if (!free_logical_block(inode, logical)) return;
+    }
+    (void)free_empty_indirect_blocks(inode);
+}
+
 static int write_file_range(u32 ino,
                             ext2_inode_t* inode,
                             u32 offset,
@@ -1487,28 +1530,31 @@ static int write_file_range(u32 ino,
         }
         done += chunk;
     }
+    if (done != 0u && offset + done > inode->size) inode->size = offset + done;
+    if (!ok) trim_failed_write(inode, offset + len);
     if (!bitmap_write_defer_end()) ok = 0;
-    if (!ok) return 0;
 
-    if (offset + len > inode->size) inode->size = offset + len;
     inode->mtime = ext2_now();
     inode->ctime = inode->mtime;
-    return write_inode(ino, inode);
+    return write_inode(ino, inode) && ok;
 }
 
 static int truncate_file(u32 ino, ext2_inode_t* inode) {
+    int ok;
+
     if (!inode) return 0;
     bitmap_write_defer_begin();
-    if (!free_inode_blocks(inode)) {
-        (void)bitmap_write_defer_end();
-        return 0;
+    ok = free_inode_blocks(inode);
+    if (ok) {
+        inode->size = 0;
+        inode->blocks_512 = 0;
+        inode->mtime = ext2_now();
+        inode->ctime = inode->mtime;
+        /* The inode must let go before the bitmap offers the blocks again. */
+        ok = write_inode(ino, inode);
     }
-    if (!bitmap_write_defer_end()) return 0;
-    inode->size = 0;
-    inode->blocks_512 = 0;
-    inode->mtime = ext2_now();
-    inode->ctime = inode->mtime;
-    return write_inode(ino, inode);
+    if (!bitmap_write_defer_end()) ok = 0;
+    return ok;
 }
 
 static int free_logical_block(ext2_inode_t* inode, u32 logical) {
@@ -1793,6 +1839,76 @@ block_device_t* ext2_block_device(void) {
     return s_ramdisk ? 0 : s_block_dev;
 }
 
+/*
+ * Every call that touches the volume shares the scratch buffers above, so it
+ * must run between these two. Interrupts stay off in between, and a USB volume
+ * claims its bus first because waiting for it later would let others in.
+ */
+unsigned int ext2_lock(void) {
+    unsigned int flags;
+
+    __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags) :: "memory");
+    if (!s_ramdisk) block_acquire(s_block_dev);
+    return flags;
+}
+
+void ext2_unlock(unsigned int flags) {
+    if (!s_ramdisk) block_release(s_block_dev);
+    __asm__ __volatile__("push %0; popf" :: "r"(flags) : "memory", "cc");
+}
+
+int ext2_lock_busy(void) {
+    return !s_ramdisk && block_busy(s_block_dev);
+}
+
+/* Return with interrupts off and the volume free. It stays free until the
+ * caller sleeps, so work that follows can lock it without waiting. */
+void ext2_wait_idle(void) {
+    __asm__ __volatile__("cli" ::: "memory");
+    while (ext2_lock_busy()) {
+        __asm__ __volatile__("sti; hlt; cli" ::: "memory");
+    }
+}
+
+static u32 count_clear_bits(const u8* bits, u32 count) {
+    u32 clear = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!bit_test(bits, i)) clear++;
+    }
+    return clear;
+}
+
+static int write_totals(void) {
+    u32 free_blocks;
+    u32 free_inodes;
+
+    if (!read_bitmaps()) return 0;
+    free_blocks = count_clear_bits(s_block_bitmap, EXT2_TOTAL_BLOCKS);
+    free_inodes = count_clear_bits(s_inode_bitmap, EXT2_TOTAL_INODES);
+
+    if (!read_block(0, s_block)) return 0;
+    write_u32_le(s_block, 1024u + 12u, free_blocks);
+    write_u32_le(s_block, 1024u + 16u, free_inodes);
+    if (!write_block(0, s_block)) return 0;
+
+    if (!read_block(EXT2_BLOCK_GROUP_DESC_BLOCK, s_block)) return 0;
+    write_u16_le(s_block, 12u, (u16)free_blocks);
+    write_u16_le(s_block, 14u, (u16)free_inodes);
+    write_u16_le(s_block, 16u, (u16)(read_u16_le(s_block, 16u) + s_used_dirs_delta));
+    if (!write_block(EXT2_BLOCK_GROUP_DESC_BLOCK, s_block)) return 0;
+    s_used_dirs_delta = 0;
+    s_totals_dirty = 0;
+    return 1;
+}
+
+/* Writes already reached the device. Settle the totals and its own cache. */
+int ext2_sync(void) {
+    if (!s_initialised) return 0;
+    if (!ext2_block_device() || ext2_is_read_only()) return 1;
+    if (s_totals_dirty && !write_totals()) return 0;
+    return block_flush(s_block_dev);
+}
+
 static int ext2_read_only(void) {
     return ext2_is_read_only();
 }
@@ -1834,6 +1950,8 @@ int ext2_init(void) {
     s_bitmaps_loaded = 0;
     s_block_bitmap_dirty = 0;
     s_inode_bitmap_dirty = 0;
+    s_totals_dirty = 0;
+    s_used_dirs_delta = 0;
     s_bitmap_write_defer_depth = 0;
     s_next_alloc_block = EXT2_FIRST_DATA_BLOCK;
 
@@ -1888,8 +2006,8 @@ int ext2_init(void) {
             terminal_puts("ext2: partition entry not populated\n");
             return 0;
         }
-#ifdef WYSE_USB_SESSION
-        if (s_block_dev->read_only) {
+#if defined(WYSE_USB_SESSION) && !defined(WYSE_USB_PERSIST)
+        if (s_block_dev->boot_media) {
             if (s_ext2_sectors < EXT2_TOTAL_BLOCKS * EXT2_SECTORS_PER_BLOCK ||
                 s_ext2_lba > s_block_dev->sector_count ||
                 s_ext2_sectors > s_block_dev->sector_count - s_ext2_lba) return 0;
@@ -2249,7 +2367,28 @@ int ext2_mkdir(const char* path) {
     if (!write_block(block, s_block)) return 0;
     if (!dir_add_entry(create.parent_ino, &create.parent, create.leaf, ino, EXT2_FT_DIR)) return 0;
     create.parent.links_count++;
+    s_used_dirs_delta++;
     return write_inode(create.parent_ino, &create.parent);
+}
+
+/* Drop one name from a file, and the file itself with its last name. */
+static int release_file_link(u32 ino, ext2_inode_t* inode) {
+    int ok;
+
+    if (inode->links_count > 1u) {
+        inode->links_count--;
+        inode->ctime = ext2_now();
+        return write_inode(ino, inode);
+    }
+    bitmap_write_defer_begin();
+    /* Device nodes keep their device number where files keep block numbers. */
+    ok = inode_is_special(inode) || free_inode_blocks(inode);
+    if (ok) {
+        k_memset(inode, 0, sizeof(*inode));
+        ok = write_inode(ino, inode) && free_inode(ino);
+    }
+    if (!bitmap_write_defer_end()) ok = 0;
+    return ok;
 }
 
 int ext2_rm(const char* path) {
@@ -2262,15 +2401,7 @@ int ext2_rm(const char* path) {
     ext2_inode_t inode;
     if (!read_inode(ino, &inode) || inode_is_dir(&inode)) return 0;
     if (!dir_remove_entry(create.parent_ino, &create.parent, create.leaf)) return 0;
-    if (inode.links_count > 1u) {
-        inode.links_count--;
-        inode.ctime = ext2_now();
-        return write_inode(ino, &inode);
-    }
-    if (!free_inode_blocks(&inode)) return 0;
-    k_memset(&inode, 0, sizeof(inode));
-    if (!write_inode(ino, &inode)) return 0;
-    return free_inode(ino);
+    return release_file_link(ino, &inode);
 }
 
 int ext2_rmdir(const char* path) {
@@ -2283,13 +2414,12 @@ int ext2_rmdir(const char* path) {
     if (ino == EXT2_ROOT_INO) return 0;
     ext2_inode_t inode;
     if (!read_inode(ino, &inode) || !inode_is_dir(&inode) || !dir_is_empty(&inode)) return 0;
-    if (!free_inode_blocks(&inode)) return 0;
     if (!dir_remove_entry(create.parent_ino, &create.parent, create.leaf)) return 0;
     if (create.parent.links_count > 0) create.parent.links_count--;
     if (!write_inode(create.parent_ino, &create.parent)) return 0;
-    k_memset(&inode, 0, sizeof(inode));
-    if (!write_inode(ino, &inode)) return 0;
-    return free_inode(ino);
+    s_used_dirs_delta--;
+    inode.links_count = 1;
+    return release_file_link(ino, &inode);
 }
 
 int ext2_link(const char* oldpath, const char* newpath) {
@@ -2579,6 +2709,50 @@ int ext2_copy(const char* src, const char* dst) {
     return ext2_write_path(dst, data, size);
 }
 
+/* Point an existing name at another inode: one block write, so never partial. */
+static int dir_set_entry(ext2_inode_t* dir, const char* name, u32 ino, u8 type) {
+    u32 blocks = inode_block_count(dir);
+
+    for (u32 logical = 0; logical < blocks; logical++) {
+        u32 block = 0;
+        if (!inode_get_data_block(dir, logical, 0, &block)) return 0;
+        if (!block) continue;
+        if (!read_block(block, s_block)) return 0;
+        for (u32 off = 0; off < EXT2_BLOCK_SIZE;) {
+            ext2_dirent_t de;
+            if (!parse_dirent(s_block, off, &de)) return 0;
+            if (de.inode != 0 && name_equals(&de, name)) {
+                write_u32_le(s_block, off, ino);
+                s_block[off + 7u] = type;
+                return write_block(block, s_block);
+            }
+            off += de.rec_len;
+        }
+    }
+    return 0;
+}
+
+static int adjust_links(u32 ino, int delta) {
+    ext2_inode_t inode;
+
+    if (!read_inode(ino, &inode)) return 0;
+    inode.links_count = (u16)(inode.links_count + delta);
+    return write_inode(ino, &inode);
+}
+
+/* Is directory ino the same as, or somewhere below, directory top? */
+static int dir_is_within(u32 ino, u32 top) {
+    for (u32 depth = 0; depth < EXT2_TOTAL_INODES; depth++) {
+        ext2_inode_t dir;
+        u32 parent = 0;
+        if (ino == top) return 1;
+        if (ino == EXT2_ROOT_INO) return 0;
+        if (!read_inode(ino, &dir) || !dir_find_entry(ino, &dir, "..", &parent, 0)) return 1;
+        ino = parent;
+    }
+    return 1;
+}
+
 int ext2_move(const char* src, const char* dst) {
     if (!s_initialised) return 0;
     if (ext2_read_only()) return 0;
@@ -2601,8 +2775,34 @@ int ext2_move(const char* src, const char* dst) {
 
     create_path_t dst_create;
     if (!resolve_create_path(dst_path, &dst_create)) return 0;
-    if (dir_find_entry(dst_create.parent_ino, &dst_create.parent, dst_create.leaf, 0, 0)) return 0;
+    ext2_inode_t moved;
+    if (!read_inode(ino, &moved)) return 0;
+    int is_dir = inode_is_dir(&moved);
+    int new_parent = dst_create.parent_ino != src_path.parent_ino;
+    if (is_dir && new_parent && dir_is_within(dst_create.parent_ino, ino)) return 0;
+
+    u32 old_ino = 0;
+    if (dir_find_entry(dst_create.parent_ino, &dst_create.parent, dst_create.leaf, &old_ino, 0)) {
+        ext2_inode_t old;
+        if (old_ino == ino) return 1;
+        if (is_dir || !read_inode(old_ino, &old) || inode_is_dir(&old)) return 0;
+        /* The name always leads to a whole file, old or new. */
+        return dir_set_entry(&dst_create.parent, dst_create.leaf, ino, type) &&
+               dir_remove_entry(src_path.parent_ino, &src_path.parent, src_path.leaf) &&
+               release_file_link(old_ino, &old);
+    }
     if (!dir_add_entry(dst_create.parent_ino, &dst_create.parent, dst_create.leaf, ino, type)) return 0;
+    if (new_parent) {
+        /* The add may have changed the inode if one path is inside the other. */
+        if (!read_inode(src_path.parent_ino, &src_path.parent)) return 0;
+    } else {
+        src_path.parent = dst_create.parent;
+    }
     if (!dir_remove_entry(src_path.parent_ino, &src_path.parent, src_path.leaf)) return 0;
+    if (is_dir && new_parent) {
+        return dir_set_entry(&moved, "..", dst_create.parent_ino, EXT2_FT_DIR) &&
+               adjust_links(dst_create.parent_ino, 1) &&
+               adjust_links(src_path.parent_ino, -1);
+    }
     return 1;
 }
