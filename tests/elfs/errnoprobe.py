@@ -19,6 +19,8 @@ CASES = [
             "chdir file: PASS",
             "getcwd tiny result: PASS",
             "execvp missing: PASS",
+            "fopen missing errno: PASS",
+            "freopen missing errno: PASS",
             "strerror enoent: PASS",
             "strerror unknown: PASS",
             "perror probe: no such file or directory",

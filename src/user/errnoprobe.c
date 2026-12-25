@@ -90,6 +90,13 @@ void _start(int argc, char** argv) {
     errno = 0;
     check_errno("execvp missing", ENOENT, execvp("missing-nope", 0));
 
+    errno = 0;
+    check_int("fopen missing result", 0, fopen("missing-nope", "r") == 0 ? 0 : 1);
+    check_int("fopen missing errno", ENOENT, errno);
+    errno = 0;
+    check_int("freopen missing result", 0, freopen("missing-nope", "r", fdopen(open("usr/bin/hello", O_RDONLY), "r")) == 0 ? 0 : 1);
+    check_int("freopen missing errno", ENOENT, errno);
+
     check_int("strerror enoent", 0, strcmp(strerror(ENOENT), "no such file or directory"));
     check_int("strerror unknown", 0, strcmp(strerror(12345), "unknown error"));
 

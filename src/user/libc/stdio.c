@@ -47,18 +47,22 @@ static int mode_to_open_mode(const char* mode, uint32_t* out) {
     return 1;
 }
 
-static int fd_from_mode(const char* mode, const char* path) {
-    uint32_t flags = 0;
-    if (!mode_to_open_mode(mode, &flags)) {
-        return -1;
-    }
-    return sys_open_mode(path, flags);
-}
-
 static void stdio_set_errno_from_raw(int raw) {
     if (raw < 0) {
         errno = -raw;
     }
+}
+
+static int fd_from_mode(const char* mode, const char* path) {
+    uint32_t flags = 0;
+    int fd;
+    if (!mode_to_open_mode(mode, &flags)) {
+        errno = EINVAL;
+        return -1;
+    }
+    fd = sys_open_mode(path, flags);
+    if (fd < 0) stdio_set_errno_from_raw(fd);
+    return fd;
 }
 
 static int stream_fail(FILE* stream, int err) {

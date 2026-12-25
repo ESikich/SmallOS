@@ -25,7 +25,9 @@ char* strerror(int errnum) {
         case EFAULT: return "bad address";
         case EBUSY: return "device or resource busy";
         case EEXIST: return "file exists";
+        case ENODEV: return "no such device";
         case ENOTDIR: return "not a directory";
+        case EROFS: return "read-only file system";
         case EISDIR: return "is a directory";
         case EINVAL: return "invalid argument";
         case ENFILE: return "file table full";
