@@ -40,7 +40,7 @@ typedef struct {
     u32 ramdisk_phys;
     u32 ramdisk_size;
     u32 ramdisk_valid;
-    u32 reserved;
+    u32 framebuffer_pages; /* Old loaders leave this zero for one page. */
 } boot_info_t;
 
 static inline const boot_info_t* boot_info_get(void) {

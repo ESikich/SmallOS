@@ -7,6 +7,8 @@
 #include "cpu.h"
 #include "ports.h"
 #include "timer.h"
+#include "pci.h"
+#include "uapi_display.h"
 
 #define FB_FONT_WIDTH 8u
 #define FB_FONT_HEIGHT 16u
@@ -132,6 +134,10 @@ static void fb_irq_restore(unsigned int flags) {
     __asm__ __volatile__("push %0; popf" :: "r"(flags) : "memory", "cc");
 }
 
+static void fb_irq_enable(void) { __asm__ __volatile__("sti" ::: "memory"); }
+
+#include "fb_geode.h"
+
 static int fb_wait_vblank(void) {
     unsigned int flags;
     unsigned int i;
@@ -146,7 +152,7 @@ static int fb_wait_vblank(void) {
      * an existing retrace is still late enough to show a small top-edge tear.
      */
     flags = fb_irq_save();
-    __asm__ __volatile__("sti" ::: "memory");
+    fb_irq_enable();
     unsigned start=timer_get_ticks();
     unsigned limit=timer_get_hz()/25u+1u;
 
@@ -614,6 +620,14 @@ int fb_console_init(void) {
         }
     }
 
+    /* Keep the ordinary terminal and blit path on page zero. Only an
+       explicit display mapping opts into Geode page flipping. */
+    if (!fb->page_flip_ready && info->framebuffer_pages == 2 &&
+        bytes <= FB_MAX_BYTES/2 && gx_display_probe(fb->phys, fb->pitch, bytes)) {
+        fb->mapped_bytes = bytes * 2;
+        terminal_puts("boot: PASS framebuffer: Geode GX double buffering available\n");
+    }
+
     paging_map_kernel_range(FB_CONSOLE_VIRT_BASE,
                             fb->phys,
                             fb->mapped_bytes,
@@ -653,7 +667,7 @@ int fb_console_map_user(u32* pd, unsigned int* out_base,
                         unsigned int* out_draw_page) {
     u32 flags;
 
-    if (!fb || !fb->ready || !fb->page_flip_ready || !pd) {
+    if (!fb || !fb->ready || (!fb->page_flip_ready && !gx_dc) || !pd) {
         return 0;
     }
 
@@ -675,12 +689,18 @@ int fb_console_map_user(u32* pd, unsigned int* out_base,
 
     if (out_base) *out_base = FB_CONSOLE_USER_BASE;
     if (out_page_bytes) *out_page_bytes = fb->page_bytes;
-    if (out_page_count) *out_page_count = fb->page_count;
-    if (out_draw_page) *out_draw_page = fb->draw_page;
+    if (out_page_count) *out_page_count = gx_dc ? 2u : fb->page_count;
+    if (out_draw_page) *out_draw_page = gx_dc ? 1u - fb->visible_page : fb->draw_page;
     return 1;
 }
 
 int fb_console_present_page(unsigned int page, unsigned int* out_next_page) {
+    if (gx_dc) return gx_present_page(page, out_next_page);
+    if (page == SYS_DISPLAY_PAGE_PENDING && fb && fb->page_flip_ready) {
+        if (out_next_page) *out_next_page = fb->draw_page;
+        return 1;
+    }
+    page &= ~SYS_DISPLAY_PAGE_ASYNC;
     if (!fb || !fb->ready || !fb->page_flip_ready || page >= fb->page_count) {
         return 0;
     }
@@ -784,7 +804,7 @@ int fb_console_blit_stride(unsigned int x, unsigned int y, unsigned int w,
     /* The Wyse guest paces video in userspace. Keep the timer and audio
        service running while a scrolling frame crosses the slow VBE bus. */
     unsigned int flags = fb_irq_save();
-    __asm__ __volatile__("sti" ::: "memory");
+    fb_irq_enable();
 #endif
     for (unsigned int py = 0; py < h; py++) {
         volatile u32* dst =
@@ -800,6 +820,10 @@ int fb_console_blit_stride(unsigned int x, unsigned int y, unsigned int w,
 }
 
 void fb_console_reset_scanout(void) {
+    if (gx_dc) {
+        gx_restore_page();
+        return;
+    }
     if (!fb || !fb->ready || !fb->page_flip_ready) {
         return;
     }

@@ -49,6 +49,11 @@ typedef struct sys_display_map_info {
     unsigned int draw_page;
 } sys_display_map_info_t;
 
+/* OR ASYNC into the page to queue a flip. If next_page is PENDING,
+ * poll with page=PENDING before touching the old scanout buffer. */
+#define SYS_DISPLAY_PAGE_ASYNC   0x80000000u
+#define SYS_DISPLAY_PAGE_PENDING 0xffffffffu
+
 typedef struct sys_display_present_page {
     unsigned int page;
     unsigned int next_page;

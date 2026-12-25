@@ -46,6 +46,7 @@ BOOT_E820_ENTRY_SIZE equ 24
 BOOT_RAMDISK_PHYS_OFF  equ 816
 BOOT_RAMDISK_SIZE_OFF  equ 820
 BOOT_RAMDISK_VALID_OFF equ 824
+BOOT_FB_PAGES_OFF    equ 828
 BOOT_FB_FORMAT_XRGB8888 equ 1
 MBR_PARTITION_TABLE_OFFSET equ 446
 MBR_PARTITION_ENTRY_SIZE   equ 16
@@ -1213,11 +1214,24 @@ vbe_setup:
     cmp ax, 0x004F
     jne .set_fail
 
-    mov ax, LOADER2_SEGMENT
-    mov ds, ax
-    mov ax, BOOT_INFO_SEG
-    mov es, ax
-
+    ; Query the live linear stride and maximum scanlines after the mode
+    ; switch. Keep one page unless the BIOS confirms a full second page.
+    mov ax, 0x4F06
+    mov bx, 1
+    int 0x10
+    mov cx, LOADER2_SEGMENT
+    mov ds, cx
+    mov cx, BOOT_INFO_SEG
+    mov es, cx
+    cmp ax, 0x004F
+    jne .single
+    cmp bx, [vbe_mode_info + 0x10]
+    jne .single
+    shr dx, 1
+    cmp dx, [vbe_mode_info + 0x14]
+    jb .single
+    mov dword [es:BOOT_FB_PAGES_OFF], 2
+.single:
     mov eax, [vbe_mode_info + 0x28]
     mov [es:BOOT_FB_PHYS_OFF], eax
     xor eax, eax
