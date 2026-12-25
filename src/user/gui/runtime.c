@@ -466,6 +466,11 @@ static int g_has_emulator;
 static int g_has_boot_game;
 
 static void queue_boot_game(void) {
+    if (regular_file("/bin/route")) {
+        g_launch_kind = LAUNCH_ELF;
+        u_strcpy_n(g_launch_path, "/bin/route", sizeof(g_launch_path));
+        return;
+    }
     g_launch_kind = LAUNCH_NES;
     u_strcpy_n(g_launch_path, "/boot/mario.nes", sizeof(g_launch_path));
 }
@@ -1674,7 +1679,8 @@ int gui_runtime_run(const gui_runtime_options_t* options) {
     }
     {
         g_has_emulator = regular_file("/bin/wysenes");
-        g_has_boot_game = g_has_emulator && regular_file("/boot/mario.nes");
+        g_has_boot_game = g_has_emulator &&
+            (regular_file("/bin/route") || regular_file("/boot/mario.nes"));
         gui_desktop_shell_services_t shell_services = {
             gui_open_app, shell_request_quit, shell_minimize,
             shell_restore_focus, shell_invalidate_full,
