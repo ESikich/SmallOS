@@ -1011,24 +1011,21 @@ static int parse_dirent(const u8* buf, u32 off, ext2_dirent_t* out) {
     return 1;
 }
 
-static int dir_find_entry(u32 dir_ino,
-                          ext2_inode_t* dir,
-                          const char* name,
-                          u32* out_ino,
-                          u8* out_type) {
-    if (!dir || !inode_is_dir(dir) || !name) return 0;
+/* Returns 1 when found, 0 when absent and -1 when the directory is unreadable. */
+static int dir_search(ext2_inode_t* dir, const char* name, u32* out_ino, u8* out_type) {
+    if (!dir || !inode_is_dir(dir) || !name) return -1;
 
     u32 blocks = inode_block_count(dir);
     for (u32 logical = 0; logical < blocks; logical++) {
         u32 block = 0;
-        if (!inode_get_data_block(dir, logical, 0, &block)) return 0;
+        if (!inode_get_data_block(dir, logical, 0, &block)) return -1;
         if (!block) continue;
-        if (!read_block(block, s_block)) return 0;
+        if (!read_block(block, s_block)) return -1;
 
         u32 off = 0;
         while (off < EXT2_BLOCK_SIZE) {
             ext2_dirent_t de;
-            if (!parse_dirent(s_block, off, &de)) return 0;
+            if (!parse_dirent(s_block, off, &de)) return -1;
             if (de.inode != 0 && name_equals(&de, name)) {
                 if (out_ino) *out_ino = de.inode;
                 if (out_type) *out_type = de.file_type;
@@ -1038,8 +1035,16 @@ static int dir_find_entry(u32 dir_ino,
         }
     }
 
-    (void)dir_ino;
     return 0;
+}
+
+static int dir_find_entry(u32 dir_ino,
+                          ext2_inode_t* dir,
+                          const char* name,
+                          u32* out_ino,
+                          u8* out_type) {
+    (void)dir_ino;
+    return dir_search(dir, name, out_ino, out_type) > 0;
 }
 
 static int path_append_part(char* out, u32 out_size, const char* part) {
@@ -1266,7 +1271,8 @@ static int dir_add_entry(u32 dir_ino,
                          u32 child_ino,
                          u8 type) {
     if (!dir || !inode_is_dir(dir) || !name || name[0] == '\0') return 0;
-    if (dir_find_entry(dir_ino, dir, name, 0, 0)) return 0;
+    /* An unreadable directory may already hold this name. */
+    if (dir_search(dir, name, 0, 0) != 0) return 0;
 
     u16 need = dir_rec_len((unsigned int)k_strlen(name));
     u32 blocks = inode_block_count(dir);
@@ -2756,14 +2762,16 @@ static int dir_is_within(u32 ino, u32 top) {
 /*
  * While a file moves, both names lead to it and its link count is one higher.
  * If the move stops there, removing either name leaves the other intact. The
- * count must stay raised if the new name was written after all.
+ * count must stay raised if the new name was written after all, or may have been.
  */
 static void move_drop_spare_link(const create_path_t* dst, u32 ino) {
     ext2_inode_t parent;
     u32 found = 0;
+    int result;
 
     if (!read_inode(dst->parent_ino, &parent)) return;
-    if (dir_find_entry(dst->parent_ino, &parent, dst->leaf, &found, 0) && found == ino) return;
+    result = dir_search(&parent, dst->leaf, &found, 0);
+    if (result < 0 || (result > 0 && found == ino)) return;
     (void)adjust_links(ino, -1);
 }
 
