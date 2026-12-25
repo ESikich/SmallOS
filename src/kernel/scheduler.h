@@ -76,14 +76,20 @@ void sched_tick(unsigned int esp);
  *
  * This is used by scheduler-aware kernel paths, not by SYS_YIELD.  SYS_YIELD
  * parks with sti; hlt; cli and lets interrupt handling drive any scheduler
- * switch.  esp must be a stack pointer that sched_switch can resume via iretd
- * exactly as it would a timer-preempted context.
+ * switch.  esp must point to the saved return address for sched_switch.
+ * Interrupt stubs resume through iretd. A parked kernel task resumes
+ * through sched_park_kernel_task's register restore and return.
  *
  * Resets the tick counter so the next process gets a full quantum.
  *
  * Must be called with interrupts disabled (the int 0x80 gate clears IF).
  */
 void sched_yield_now(unsigned int esp);
+
+/* Called with interrupts disabled after a kernel task marks itself asleep.
+ * Returns immediately if nothing else can run. Recheck the wait condition
+ * before idling. Never use this from an interrupt or a user task. */
+void sched_park_kernel_task(void);
 
 /*
  * sched_exit_current(esp)

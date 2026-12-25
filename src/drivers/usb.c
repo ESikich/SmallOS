@@ -3045,10 +3045,13 @@ static void usb_service_sleep_until(unsigned int tick) {
     current->sleep_until = tick;
     current->state = PROCESS_STATE_SLEEPING;
 
-    __asm__ __volatile__("sti" ::: "memory");
+    /* Polling is complete. Let a runnable task use the rest of this tick.
+       If the machine is idle, check and halt atomically with respect to IRQs. */
+    sched_park_kernel_task();
     while (current->state != PROCESS_STATE_RUNNING) {
-        __asm__ __volatile__("hlt" ::: "memory");
+        __asm__ __volatile__("sti; hlt; cli" ::: "memory");
     }
+    __asm__ __volatile__("sti" ::: "memory");
 }
 
 static void usb_service_wait_next_poll(void) {
