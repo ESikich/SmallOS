@@ -12,6 +12,7 @@ typedef struct gui_desktop_shell_services {
     void (*invalidate_full)(void);
     void (*invalidate_taskbar)(void);
     unsigned int (*shown_presents)(void);
+    void (*launch_game)(void);
 } gui_desktop_shell_services_t;
 
 void gui_desktop_shell_init(int width, int height,

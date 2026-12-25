@@ -394,6 +394,7 @@ static uint32_t min_deadline(uint32_t a, uint32_t b) {
 typedef enum {
     LAUNCH_NONE = 0,
     LAUNCH_ELF,
+    LAUNCH_NES,
     LAUNCH_EDIT,
     LAUNCH_BMP,
 } launch_kind_t;
@@ -455,7 +456,23 @@ static int is_program_path(const char* path) {
            s_starts_with(path, "/usr/libexec/tests/");
 }
 
+static int regular_file(const char* path) {
+    uint32_t size = 0;
+    int directory = 0;
+    return sys_stat(path, &size, &directory) == 0 && !directory;
+}
+
+static int g_has_emulator;
+static int g_has_boot_game;
+
+static void queue_boot_game(void) {
+    g_launch_kind = LAUNCH_NES;
+    u_strcpy_n(g_launch_path, "/boot/mario.nes", sizeof(g_launch_path));
+}
+
 static launch_kind_t launch_kind_for_path(const char* path) {
+    if (g_has_emulator && (s_ends_with(path, ".nes") || s_ends_with(path, ".NES")))
+        return LAUNCH_NES;
     if (s_ends_with(path, ".elf")) return LAUNCH_ELF;
     if (is_program_path(path)) return LAUNCH_ELF;
     if (s_ends_with(path, ".bmp") || s_ends_with(path, ".BMP")) return LAUNCH_BMP;
@@ -472,7 +489,7 @@ int gui_app_services_open_path(gui_app_context_t* context, const char* path) {
     if (kind == LAUNCH_BMP) {
         return gui_app_open(context, GUI_APP_VIEWER, path) ? 2 : 0;
     }
-    if (kind == LAUNCH_ELF) {
+    if (kind == LAUNCH_ELF || kind == LAUNCH_NES) {
         g_launch_kind = kind;
         u_strcpy_n(g_launch_path, path, sizeof(g_launch_path));
         return 3;
@@ -501,6 +518,11 @@ static int run_queued_launch(gfx_context_t* gfx, int* sw, int* sh) {
         argv[0] = name;
         argv[1] = 0;
         pid = sys_exec_foreground(path, 1, argv);
+    } else if (kind == LAUNCH_NES) {
+        argv[0] = "wysenes";
+        argv[1] = path;
+        argv[2] = 0;
+        pid = sys_exec_foreground("/bin/wysenes", 2, argv);
     } else if (kind == LAUNCH_BMP) {
         argv[0] = "bmpview";
         argv[1] = path;
@@ -534,6 +556,8 @@ static int run_queued_launch(gfx_context_t* gfx, int* sw, int* sh) {
     g_screen_width = *sw;
     g_screen_height = *sh;
     gui_desktop_shell_resize(*sw, *sh);
+    if (kind == LAUNCH_NES && (pid < 0 || status != 0))
+        gui_desktop_shell_set_notice("Game launch failed", sys_get_ticks() + 4 * SMALLOS_TIMER_HZ);
     return 1;
 }
 
@@ -1434,7 +1458,7 @@ static int hover_key(int mx, int my) {
 }
 
 static int invalidate_hover_key(int sw, int sh, int key) {
-    if (key >= 1000 && key < 1002) {
+    if (key >= 1000 && key < 1003) {
         int idx = key - 1000;
         invalidate_rect(sw, sh, gui_desktop_shell_icon_bounds(idx));
         return 1;
@@ -1542,6 +1566,7 @@ static void handle_click(int mx, int my, gui_fp_t mxf, gui_fp_t myf, int sw, int
     /* desktop icon? */
     int hi = gui_desktop_shell_icon_hit(mx, my);
     if (hi >= 0) {
+        if (hi == 2) { queue_boot_game(); return; }
         (void)gui_open_app(hi == 0 ? GUI_APP_FILES : GUI_APP_SHELL, 0);
         return;
     }
@@ -1648,10 +1673,13 @@ int gui_runtime_run(const gui_runtime_options_t* options) {
         gui_framework_runtime_init(sw, sh, &framework_services);
     }
     {
+        g_has_emulator = regular_file("/bin/wysenes");
+        g_has_boot_game = g_has_emulator && regular_file("/boot/mario.nes");
         gui_desktop_shell_services_t shell_services = {
             gui_open_app, shell_request_quit, shell_minimize,
             shell_restore_focus, shell_invalidate_full,
-            shell_invalidate_taskbar, shell_shown_presents
+            shell_invalidate_taskbar, shell_shown_presents,
+            g_has_boot_game ? queue_boot_game : 0
         };
         gui_desktop_shell_init(sw, sh, &shell_services);
     }
@@ -1670,6 +1698,7 @@ int gui_runtime_run(const gui_runtime_options_t* options) {
     invalidate_full(sw, sh);
     g_startup_ram_bytes = sample_self_ram();
 
+    int pad_ready = 1;
     while (!g_should_quit) {
         sys_input_event_t events[INPUT_BATCH];
         int got = 0;
@@ -1688,6 +1717,16 @@ int gui_runtime_run(const gui_runtime_options_t* options) {
             for (int ei = 0; ei < n && !g_should_quit; ei++) {
                 sys_input_event_t* ev = &events[ei];
 
+                if (ev->type == SYS_INPUT_TYPE_NES_PAD && g_has_boot_game) {
+                    /* Ignore the tail of the Select + Start exit chord. */
+                    if (!ev->buttons) pad_ready = 1;
+                    else {
+                        if (pad_ready && ev->buttons == 8u && !gui_modal_active())
+                            queue_boot_game();
+                        pad_ready = 0;
+                    }
+                    continue;
+                }
                 if (ev->type == SYS_INPUT_TYPE_KEY &&
                     (ev->flags & SYS_INPUT_KEY_PRESSED) != 0u) {
                     unsigned int a = ev->ascii & 0xFFu;

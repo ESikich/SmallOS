@@ -16,10 +16,21 @@
 #define SYS_SOUND_OP_OPL_SEQUENCE_STOP 13u
 #define SYS_SOUND_OP_OPL_EFFECT  14u
 #define SYS_SOUND_OP_OPL_EFFECT_STOP 15u
+#define SYS_SOUND_OP_PCM_S16     16u
+#define SYS_SOUND_OP_PCM_CLOCK   17u
+
+/* Playback position and reserve in DAC frames. The counter wraps at 2^32. */
+typedef struct sys_sound_pcm_clock {
+    unsigned int played;
+    unsigned int queued;
+    unsigned int hz;
+    unsigned int underruns;
+} sys_sound_pcm_clock_t;
 
 #define SYS_SOUND_CAP_PC_SPEAKER 0x00000001u
 #define SYS_SOUND_CAP_PCM_U8     0x00000002u
 #define SYS_SOUND_CAP_ADLIB      0x00000004u
+#define SYS_SOUND_CAP_PCM_S16    0x00000008u
 
 #define SYS_SOUND_MIN_HZ          20u
 #define SYS_SOUND_MAX_HZ       20000u
@@ -31,6 +42,13 @@
 #define SYS_SOUND_OPL_SEQUENCE_MAX_EVENTS 8192u
 #define SYS_SOUND_OPL_EFFECT_MAX_SAMPLES 8192u
 #define SYS_SOUND_OPL_SEQUENCE_FLAG_LOOP 0x00000001u
+
+/* Signed 16-bit mono stream. Count is in samples, not bytes. */
+typedef struct sys_sound_pcm_s16 {
+    const short* samples;
+    unsigned int count;
+    unsigned int sample_hz;
+} sys_sound_pcm_s16_t;
 
 typedef struct sys_sound_pit_sequence {
     const unsigned char* samples;

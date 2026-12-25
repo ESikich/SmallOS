@@ -328,6 +328,25 @@ int sys_input_wait_until_impl(syscall_regs_t* regs,
 int sys_sound_op_impl(unsigned int op, unsigned int arg1,
                              unsigned int arg2) {
     switch (op) {
+    case SYS_SOUND_OP_PCM_CLOCK: {
+        sys_sound_pcm_clock_t clock;
+        if (!user_buf_ok(arg1, sizeof(clock))) return -EFAULT;
+        if (!sound_pcm_clock(&clock)) return -EIO;
+        return copy_to_user((void*)arg1, &clock, sizeof(clock));
+    }
+    case SYS_SOUND_OP_PCM_S16: {
+        sys_sound_pcm_s16_t req;
+        unsigned int bytes;
+        int rc = copy_from_user(&req, (const void*)arg1, sizeof(req));
+        if (rc < 0) return rc;
+        if (!req.count || req.count > SYS_SOUND_PCM_MAX_SAMPLES ||
+            req.sample_hz < SYS_SOUND_PCM_MIN_HZ || req.sample_hz > SYS_SOUND_PCM_MAX_HZ)
+            return -EINVAL;
+        if (!user_count_bytes_ok((unsigned int)req.samples, req.count,
+                                 sizeof(req.samples[0]), &bytes))
+            return -EFAULT;
+        return sound_pcm_s16(req.samples, req.count, req.sample_hz);
+    }
     case SYS_SOUND_OP_PCM_U8:
     case SYS_SOUND_OP_PCM_U8_LEGACY:
     case SYS_SOUND_OP_PCM_U8_SB16_8: {

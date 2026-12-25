@@ -12,7 +12,7 @@
 #define TASKBAR_H 24
 #define START_W 174
 #define START_ROW_H 18
-#define ICON_COUNT 2
+#define ICON_COUNT 3
 
 typedef struct desktop_icon {
     int x, y;
@@ -62,20 +62,29 @@ static int contains(gui_rect_t r, int x, int y) {
     return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 }
 
+static int icon_count(void) {
+    return g_shell.services.launch_game ? ICON_COUNT : ICON_COUNT - 1;
+}
+
 static int entry_count(void) {
-    return (int)gui_app_registry_launcher_count() + 1;
+    return (int)gui_app_registry_launcher_count() + 1 + !!g_shell.services.launch_game;
 }
 
 static const char* entry_label(int index) {
     const gui_app_descriptor_t* descriptor;
-    if (index == (int)gui_app_registry_launcher_count()) return "Quit";
+    if (index == entry_count() - 1) return "Quit";
+    if (index == (int)gui_app_registry_launcher_count()) return "Games";
     descriptor = gui_app_registry_launcher_at((unsigned int)index);
     return descriptor ? descriptor->launcher_label : "";
 }
 
 static void activate_entry(int index) {
     const gui_app_descriptor_t* descriptor;
-    if (index == (int)gui_app_registry_launcher_count()) {
+    if (index == (int)gui_app_registry_launcher_count() && g_shell.services.launch_game) {
+        g_shell.services.launch_game();
+        return;
+    }
+    if (index == entry_count() - 1) {
         if (g_shell.services.request_quit) g_shell.services.request_quit();
         return;
     }
@@ -127,6 +136,7 @@ void gui_desktop_shell_resize(int width, int height) {
     g_shell.width = width; g_shell.height = height;
     g_shell.icons[0] = (desktop_icon_t){width - 80, 30, "Files", GUI_APP_FILES};
     g_shell.icons[1] = (desktop_icon_t){width - 80, 90, "Shell", GUI_APP_SHELL};
+    g_shell.icons[2] = (desktop_icon_t){width - 80, 150, "Games", 0};
 }
 
 void gui_desktop_shell_set_notice(const char* text, uint32_t until) {
@@ -234,21 +244,29 @@ int gui_desktop_shell_click(int x, int y) {
 }
 
 int gui_desktop_shell_icon_hit(int x, int y) {
-    for (int i = 0; i < ICON_COUNT; i++)
+    for (int i = 0; i < icon_count(); i++)
         if (x >= g_shell.icons[i].x && x < g_shell.icons[i].x + 32 &&
             y >= g_shell.icons[i].y && y < g_shell.icons[i].y + 32) return i;
     return -1;
 }
 
 gui_rect_t gui_desktop_shell_icon_bounds(int index) {
-    if (index < 0 || index >= ICON_COUNT) return gui_rect_make(0, 0, 0, 0);
+    if (index < 0 || index >= icon_count()) return gui_rect_make(0, 0, 0, 0);
     return gui_rect_make(g_shell.icons[index].x - 2,
                          g_shell.icons[index].y - 2, 36, 44);
 }
 
 static void draw_icon(gfx_surface_t* s, int index) {
     int x = g_shell.icons[index].x, y = g_shell.icons[index].y;
-    if (index == 0) {
+    if (index == 2) {
+        gui_canvas_fill_rect(s, x, y + 5, 30, 19, 0x00DDDDDDu);
+        gui_canvas_rect(s, x, y + 5, 30, 19, COL_FRAME);
+        gui_canvas_fill_rect(s, x + 2, y + 7, 26, 15, 0x00252525u);
+        gui_canvas_fill_rect(s, x + 4, y + 13, 9, 3, 0x00EEEEEEu);
+        gui_canvas_fill_rect(s, x + 7, y + 10, 3, 9, 0x00EEEEEEu);
+        gui_canvas_fill_rect(s, x + 17, y + 15, 4, 4, 0x00EE422Eu);
+        gui_canvas_fill_rect(s, x + 23, y + 13, 4, 4, 0x00EE422Eu);
+    } else if (index == 0) {
         gui_canvas_rect(s, x, y + 6, 28, 22, COL_FRAME);
         gui_canvas_hline(s, x + 2, y + 2, 12, COL_FRAME);
         gui_canvas_vline(s, x, y + 2, 4, COL_FRAME);
@@ -277,7 +295,7 @@ void gui_desktop_shell_draw_background(gfx_surface_t* s) {
 }
 
 void gui_desktop_shell_draw_icons(gfx_surface_t* s, int hover) {
-    for (int i = 0; i < ICON_COUNT; i++) {
+    for (int i = 0; i < icon_count(); i++) {
         desktop_icon_t* icon = &g_shell.icons[i];
         if (i == hover)
             gui_canvas_fill_rect(s, icon->x - 2, icon->y - 2, 36, 44, COL_HILIGHT);

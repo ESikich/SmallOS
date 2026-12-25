@@ -769,6 +769,7 @@ int fb_console_blit_stride(unsigned int x, unsigned int y, unsigned int w,
         return 1;
     }
 
+#ifndef WYSE_TIMED_BLIT
     /* Some VBE linear modes have no live VGA retrace status. After two
        failed edge probes, back off for one second before checking again. */
     static unsigned misses, retry_tick;
@@ -779,6 +780,12 @@ int fb_console_blit_stride(unsigned int x, unsigned int y, unsigned int w,
             retry_tick=timer_get_ticks()+timer_get_hz();
         }
     }
+#else
+    /* The Wyse guest paces video in userspace. Keep the timer and audio
+       service running while a scrolling frame crosses the slow VBE bus. */
+    unsigned int flags = fb_irq_save();
+    __asm__ __volatile__("sti" ::: "memory");
+#endif
     for (unsigned int py = 0; py < h; py++) {
         volatile u32* dst =
             (volatile u32*)(fb->base + (y + py) * fb->pitch + x * 4u);
@@ -786,6 +793,9 @@ int fb_console_blit_stride(unsigned int x, unsigned int y, unsigned int w,
         fb_copy_words(dst, src, w);
     }
     cpu_write_fence();
+#ifdef WYSE_TIMED_BLIT
+    fb_irq_restore(flags);
+#endif
     return 1;
 }
 

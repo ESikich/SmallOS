@@ -7,6 +7,8 @@ int sound_tone(unsigned int frequency_hz, unsigned int duration_ms);
 int sound_pit_divisor(unsigned int divisor, unsigned int duration_ms);
 int sound_pit_sequence(const unsigned char* samples, unsigned int count,
                        unsigned int sample_hz, unsigned int divisor_scale);
+int sound_pcm_clock(sys_sound_pcm_clock_t* clock);
+int sound_pcm_s16(const short* samples, unsigned int count, unsigned int sample_hz);
 int sound_pcm_u8(const unsigned char* samples, unsigned int count,
                  unsigned int sample_hz);
 int sound_pcm_u8_legacy(const unsigned char* samples, unsigned int count,

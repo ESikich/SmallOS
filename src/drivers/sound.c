@@ -386,7 +386,14 @@ static unsigned int sound_ac97_io_bar(const pci_device_t* dev,
     return bar & AC97_BAR_IO_MASK;
 }
 
+static unsigned int sound_pcm_deadline_ticks(unsigned int count, unsigned int sample_hz);
+#include "sound_geode.h"
+
 static void sound_ac97_stop(void) {
+    if (gx_base) {
+        gx_stop();
+        return;
+    }
     if (!s_sound_ac97_present) {
         return;
     }
@@ -409,7 +416,8 @@ static int sound_ac97_probe(void) {
     s_sound_ac97_present = 0;
 
     if (!pci_find_device(AC97_VENDOR_INTEL, AC97_DEVICE_ICH, &dev)) {
-        return 0;
+        s_sound_ac97_present = gx_probe();
+        return s_sound_ac97_present;
     }
 
     s_sound_ac97_nam = sound_ac97_io_bar(&dev, 0x10u);
@@ -491,6 +499,8 @@ static int sound_ac97_pcm_u8(const unsigned char* samples, unsigned int count,
         s_sound_pcm_error_count++;
         return -EINVAL;
     }
+
+    if (gx_base) return gx_play(samples, count, sample_hz, 1);
 
     flags = irq_save();
     s_sound_active = 0u;
@@ -868,6 +878,21 @@ static int sound_pcm_u8_mode(const unsigned char* samples, unsigned int count,
     return 0;
 }
 
+int sound_pcm_clock(sys_sound_pcm_clock_t* clock) {
+    if (!gx_base || !s_sound_pcm_active ||
+        s_sound_pcm_backend != SOUND_PCM_BACKEND_AC97) return 0;
+    gx_clock(clock);
+    return 1;
+}
+
+int sound_pcm_s16(const short* samples, unsigned int count, unsigned int sample_hz) {
+    if (!samples || !count || count > SYS_SOUND_PCM_MAX_SAMPLES ||
+        sample_hz < SYS_SOUND_PCM_MIN_HZ || sample_hz > SYS_SOUND_PCM_MAX_HZ)
+        return -EINVAL;
+    if (!sound_ac97_probe() || !gx_base) return -EIO;
+    return gx_play((const unsigned char*)samples, count, sample_hz, 2);
+}
+
 int sound_pcm_u8(const unsigned char* samples, unsigned int count,
                  unsigned int sample_hz) {
     int attempted = 0;
@@ -1108,6 +1133,7 @@ unsigned int sound_caps(void) {
 
     if (sound_ac97_probe() || sound_sb_probe()) {
         caps |= SYS_SOUND_CAP_PCM_U8;
+        if (gx_base) caps |= SYS_SOUND_CAP_PCM_S16;
     }
     if (sound_opl_probe()) {
         caps |= SYS_SOUND_CAP_ADLIB;
@@ -1135,6 +1161,7 @@ void sound_stop(void) {
 }
 
 void sound_irq_handler(void) {
+    if (gx_base && s_sound_pcm_backend == SOUND_PCM_BACKEND_AC97) return;
     if (s_sound_sb_present) {
         sound_sb_ack_irq();
     }
@@ -1165,6 +1192,8 @@ void sound_status(sys_sound_status_t* out) {
 }
 
 void sound_timer_tick(void) {
+    if (gx_base && s_sound_pcm_active && s_sound_pcm_backend == SOUND_PCM_BACKEND_AC97)
+        gx_tick();
     if (s_sound_opl_seq_active) {
         s_sound_opl_seq_accum += s_sound_opl_seq_timer_hz;
         sound_opl_sequence_emit_budget(512u);
